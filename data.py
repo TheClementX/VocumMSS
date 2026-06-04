@@ -1,0 +1,202 @@
+"""
+data.py
+
+the Dataset classes for trainging and validating a MSS model. 
+Two datasets are provided, DynamicStemDataset and StaticStemDataset. 
+
+DynamicStemDataset: Used to create random windowed mixes of various stems in 
+the dataset for demixing. One pass over the data is considered as having exactly
+one random sampled window from each of the present songs.
+
+StaticStemDataset: Used to load mix stem pairs for validation.
+
+"""
+
+import torch
+from torch.utils.data import Dataset
+import os 
+from torchcodec.decoders import AudioDecoder
+from tqdm import tqdm
+import random
+
+"""
+"""
+def load_info(
+    path: str
+) -> dict: 
+    
+    info = dict()
+    decoder = AudioDecoder(path)
+    metatdata = decoder.metadata
+
+    info['sample_rate'] = metadata.sample_rate
+    info['channels'] = metadata.num_channels
+    info['samples'] = metadata.num_frames
+    info['duration'] = info['samples'] / info['sample_rate']
+
+    return info
+
+"""
+DynamicStemDataset:
+    @brief:
+        A dataset that supports random track and chunk mixing augmentations
+    @pre: 
+        This Dataset assumes that the provided root folder contains only 
+        folders of songs. Each folder only contains: bass.wav, drums.wav
+        vocals.wav, other.wav, mix.wav. 
+    @references
+        Open-Unmix reference: 
+        https://github.com/sigsep/open-unmix-pytorch/blob/master/openunmix/data.py
+"""
+class DynamicStemDataset(Dataset): 
+    def __init__(
+        self, 
+        root: str, 
+        target_file: str = "vocals.wav",
+        interference_files: List[str] = ["bass.wav", "drums.wav", "other.wav"], 
+        duration: Optional[int] = None, 
+        random_chunks: bool = False, 
+        random_tracks: bool = False, 
+        sample_rate: float = 44100.0
+    ) -> None: 
+
+        #save arguments 
+        self.root = root
+        self.target_file = target_file
+        self.interference_files = interference_files
+        self.duration = duration
+        self.random_chunks = random_chunks
+        self.random_tracks = random_tracks
+        self.sample_rate = sample_rate
+
+        #get tracks
+        self.get_tracks()
+
+
+    def __len__(self) -> int: 
+        return len(track_paths)
+
+    """
+    __getitem__: 
+        @breif:
+            A function to either return all stems mixed. If self.random_chunks
+            a random window in the selected stem will be selected for mixing. If 
+            self.random_tracks a random track will be selected for all but the target track
+        @return: 
+            returns a tuple including the mixed stems and target stem
+            shape = (1,sample_rate * sec), (1,sample_rate * sec) 
+        @notes: 
+            could potentially have out of bound issues with durations
+            that are too wide and overflow past the edge. 
+    """
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]: 
+        #create mix of files
+        mix_stems = []
+
+        #get target stem only use random_tracks for interference clips
+        target_path = self.track_paths[idx]
+        target_decoder = AudioDecoder(os.path.join(self.root), self.track_paths[idx], self.target_file)
+        if self.random_chunks: 
+            start = random.uniform(0, self.min_durations[target_path]-self.duration)
+        else: 
+            start = 0
+        end = start + self.duration
+        mix_stems.append(target_decoder[start:end])
+
+        #get interference stems
+        for file in self.interference_files: 
+            if self.random_tracks:
+                file_idx = random.randint(0, len(self.track_paths)-1)
+            else: 
+                file_idx = idx
+
+            if self.random_chunks: 
+                start = random.uniform(0, self.min_durations[file_idx]-self.duration)
+            else: 
+                start = 0
+            end = start+self.duration
+
+            file_path = os.path.join(self.root, self.track_paths[file_idx], file)
+            file_decoder = AudioDecoder(file_path)
+            mix_stems.append(file_decoder[start:end])
+            
+        stems = torch.stack(mix_stems)
+        stems = stems.sum(dim=0)
+
+
+        return stems, mix_stems[0]
+
+
+    """
+    get_tracks: 
+        @brief: 
+            create a list of all the song directories and maintain
+            a dictionary of the minimum length of each stem. This is 
+            used ensure reads and writes are withing the bounds of 
+            any given set of audiofiles.
+    """
+    def get_tracks(self): 
+        self.track_paths = os.listdir(self.root)
+        self.min_durations = dict()
+
+        for dir in self.track_paths: 
+            song_path = os.path.join(self.root, dir)
+            sources = os.listdir(song_path)
+            min_duration = min([info['duration'] for info in map(load_info, sources)])
+            self.min_durations[dir] = min_duration
+
+"""
+StaticStemDataset
+    @brief:
+        a Dataset specifically for loading mix and stem pairs 
+    @pre: 
+        This Dataset assumes that the provided root folder contains only 
+        folders of songs. Each folder only contains: bass.wav, drums.wav
+        vocals.wav, other.wav, mix.wav. 
+    @return
+        returns a stem and mix pair
+        shape = (1, L), (1, L)
+"""
+class StaticStemDataset(Dataset): 
+    def __init__(
+        root: str, 
+        target_file: str = "vocals.wav", 
+        interference_files: list[str] = ["bass.wav", "drums.wav", "other.wav"]
+
+    ):  
+        self.root = root 
+        self.target_file = target_file
+        self.interference_files = interference_files
+        self.track_paths = [os.path.join(self.root, p) for p in self.root]
+
+    def __len__(self) -> int: 
+        return len(track_paths)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]: 
+        cur_path = os.path.join(self.root, self.track_paths[idx])
+        target_decoder = AudioDecoder(os.path.join(cur_path, self.target_file))
+        target_audio = target_decoder[:]
+
+        mix = []
+        for file in self.interference_files: 
+            file_decoder = AudioDecoder(os.path.join(cur_path, file))
+            mix.append(file_decoder[:])
+
+        mix_audio = torch.stack(mix)
+        mix_audio = mix_audio.sum(dim=0)
+
+        return target_audio, mix_audio
+
+"""
+"""
+class Metrics(): 
+    def __init__(self): 
+        pass
+
+    def signal_to_distortion_ratio(self): 
+        pass
+
+
+
+
+
