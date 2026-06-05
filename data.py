@@ -13,13 +13,19 @@ StaticStemDataset: Used to load mix stem pairs for validation.
 """
 
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, DataLoader
 import os 
 from torchcodec.decoders import AudioDecoder
 from tqdm import tqdm
 import random
+from typing import * 
 
 """
+load_info: 
+    @brief: 
+        parses the metadata info from the decoder object of a file. 
+    @return: 
+        a dictionary of info containing: sample_rate, channels, samples, duration
 """
 def load_info(
     path: str
@@ -27,7 +33,7 @@ def load_info(
     
     info = dict()
     decoder = AudioDecoder(path)
-    metatdata = decoder.metadata
+    metadata = decoder.metadata
 
     info['sample_rate'] = metadata.sample_rate
     info['channels'] = metadata.num_channels
@@ -53,8 +59,8 @@ class DynamicStemDataset(Dataset):
         self, 
         root: str, 
         target_file: str = "vocals.wav",
-        interference_files: List[str] = ["bass.wav", "drums.wav", "other.wav"], 
-        duration: Optional[int] = None, 
+        interference_files: list[str] = ["bass.wav", "drums.wav", "other.wav"], 
+        duration: Optional[float] = 8.0, 
         random_chunks: bool = False, 
         random_tracks: bool = False, 
         sample_rate: float = 44100.0
@@ -74,14 +80,15 @@ class DynamicStemDataset(Dataset):
 
 
     def __len__(self) -> int: 
-        return len(track_paths)
+        return len(self.track_paths)
 
     """
     __getitem__: 
         @breif:
-            A function to either return all stems mixed. If self.random_chunks
-            a random window in the selected stem will be selected for mixing. If 
-            self.random_tracks a random track will be selected for all but the target track
+            A function to return either random mixed stems or deterministic stems. 
+            If self.random_chunks a random window in the selected stem will be 
+            selected for mixing. If self.random_tracks a random track will be selected
+            for all but the target track.
         @return: 
             returns a tuple including the mixed stems and target stem
             shape = (1,sample_rate * sec), (1,sample_rate * sec) 
@@ -95,7 +102,7 @@ class DynamicStemDataset(Dataset):
 
         #get target stem only use random_tracks for interference clips
         target_path = self.track_paths[idx]
-        target_decoder = AudioDecoder(os.path.join(self.root), self.track_paths[idx], self.target_file)
+        target_decoder = AudioDecoder(os.path.join(self.root), target_path, self.target_file)
         if self.random_chunks: 
             start = random.uniform(0, self.min_durations[target_path]-self.duration)
         else: 
@@ -132,7 +139,7 @@ class DynamicStemDataset(Dataset):
         @brief: 
             create a list of all the song directories and maintain
             a dictionary of the minimum length of each stem. This is 
-            used ensure reads and writes are withing the bounds of 
+            used ensure reads and writes are within the bounds of 
             any given set of audiofiles.
     """
     def get_tracks(self): 
@@ -141,7 +148,8 @@ class DynamicStemDataset(Dataset):
 
         for dir in self.track_paths: 
             song_path = os.path.join(self.root, dir)
-            sources = os.listdir(song_path)
+            print(song_path)
+            sources = [os.path.join(song_path, source) for source in os.listdir(song_path)]
             min_duration = min([info['duration'] for info in map(load_info, sources)])
             self.min_durations[dir] = min_duration
 
@@ -159,6 +167,7 @@ StaticStemDataset
 """
 class StaticStemDataset(Dataset): 
     def __init__(
+        self, 
         root: str, 
         target_file: str = "vocals.wav", 
         interference_files: list[str] = ["bass.wav", "drums.wav", "other.wav"]
@@ -167,17 +176,17 @@ class StaticStemDataset(Dataset):
         self.root = root 
         self.target_file = target_file
         self.interference_files = interference_files
-        self.track_paths = [os.path.join(self.root, p) for p in self.root]
+        self.track_paths = [os.path.join(self.root, p) for p in os.listdir(self.root)]
 
     def __len__(self) -> int: 
-        return len(track_paths)
+        return len(self.track_paths)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]: 
         cur_path = os.path.join(self.root, self.track_paths[idx])
         target_decoder = AudioDecoder(os.path.join(cur_path, self.target_file))
         target_audio = target_decoder[:]
 
-        mix = []
+        mix = [target_audio]
         for file in self.interference_files: 
             file_decoder = AudioDecoder(os.path.join(cur_path, file))
             mix.append(file_decoder[:])
@@ -189,6 +198,31 @@ class StaticStemDataset(Dataset):
 
 """
 """
+def verify_dynamic_dataset(test_dataset: DynamicStemDataset, break_length: int = 10): 
+    test_dataloader = DataLoader(
+        dataset=test_dataset, 
+        batch_size=6
+    )
+
+    for i, x, y in enumerate(test_dataloader): 
+        print(f"target has shape {x.shape}, stems have shape {y.shape}")
+        if i > break_length: break
+
+
+"""
+"""
+def verify_static_dataset(test_dataset: StaticStemDataset, break_length: int = 10): 
+    test_dataloader = DataLoader(
+        dataset=test_dataset, 
+        batch_size=6
+    )
+
+    for i, x, y in enumerate(test_dataloader): 
+        print(f"target has shape {x.shape}, stems have shape {y.shape}")
+        if i > break_length: break
+
+"""
+"""
 class Metrics(): 
     def __init__(self): 
         pass
@@ -196,7 +230,22 @@ class Metrics():
     def signal_to_distortion_ratio(self): 
         pass
 
+def main(): 
+    test_dynamic_dataset = DynamicStemDataset(
+        '/home/clem3nti/projects/vocum/musdb18hq/train',
+        random_chunks=True, 
+        random_tracks=True
+    )
 
+    test_static_dataset = StaticStemDataset(
+        '/home/clem3nti/projects/vocum/musdb18hq/train'
+    )
+
+    verify_dynamic_dataset(test_dynamic_dataset)
+    verify_static_dataset(test_static_dataset)
+
+if __name__ == "__main__": 
+    main()
 
 
 
