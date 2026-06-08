@@ -10,6 +10,13 @@ one random sampled window from each of the present songs.
 
 StaticStemDataset: Used to load mix stem pairs for validation.
 
+NOTES: 
+    -> dataloaders could need a min length check
+    -> StaticStemDataset is not batchable, will need some sort of 
+    masking for this to increase speed. 
+    -> could be some rounding errors with lengths that can lead to off 
+    by one sizes. 
+
 """
 
 import torch
@@ -37,8 +44,8 @@ def load_info(
 
     info['sample_rate'] = metadata.sample_rate
     info['channels'] = metadata.num_channels
-    info['samples'] = metadata.num_frames
-    info['duration'] = info['samples'] / info['sample_rate']
+    info['duration'] = metadata.duration_seconds
+    info['samples'] = info['duration'] * info['sample_rate']
 
     return info
 
@@ -91,24 +98,25 @@ class DynamicStemDataset(Dataset):
             for all but the target track.
         @return: 
             returns a tuple including the mixed stems and target stem
-            shape = (1,sample_rate * sec), (1,sample_rate * sec) 
+            shape = (1,sample_rate * sec), (1,sample_rate * sec) = (mix, target)
         @notes: 
             could potentially have out of bound issues with durations
             that are too wide and overflow past the edge. 
     """
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]: 
         #create mix of files
-        mix_stems = []
 
         #get target stem only use random_tracks for interference clips
         target_path = self.track_paths[idx]
-        target_decoder = AudioDecoder(os.path.join(self.root), target_path, self.target_file)
+        target_decoder = AudioDecoder(os.path.join(self.root, target_path, self.target_file))
         if self.random_chunks: 
             start = random.uniform(0, self.min_durations[target_path]-self.duration)
         else: 
             start = 0
         end = start + self.duration
-        mix_stems.append(target_decoder[start:end])
+        target_audio = target_decoder.get_samples_played_in_range(start_seconds=start, stop_seconds=end).data
+
+        mix = [target_audio]
 
         #get interference stems
         for file in self.interference_files: 
@@ -116,22 +124,23 @@ class DynamicStemDataset(Dataset):
                 file_idx = random.randint(0, len(self.track_paths)-1)
             else: 
                 file_idx = idx
+            file_path = self.track_paths[file_idx]
 
             if self.random_chunks: 
-                start = random.uniform(0, self.min_durations[file_idx]-self.duration)
+                start = random.uniform(0, self.min_durations[file_path]-self.duration)
             else: 
                 start = 0
             end = start+self.duration
 
             file_path = os.path.join(self.root, self.track_paths[file_idx], file)
             file_decoder = AudioDecoder(file_path)
-            mix_stems.append(file_decoder[start:end])
+            mix.append(file_decoder.get_samples_played_in_range(start_seconds=start, stop_seconds=end).data)
             
-        stems = torch.stack(mix_stems)
-        stems = stems.sum(dim=0)
+        mix_audio = torch.stack(mix)
+        mix_audio = mix_audio.sum(dim=0)
 
 
-        return stems, mix_stems[0]
+        return target_audio, mix_audio
 
 
     """
@@ -146,9 +155,8 @@ class DynamicStemDataset(Dataset):
         self.track_paths = os.listdir(self.root)
         self.min_durations = dict()
 
-        for dir in self.track_paths: 
+        for dir in tqdm(self.track_paths, leave=False): 
             song_path = os.path.join(self.root, dir)
-            print(song_path)
             sources = [os.path.join(song_path, source) for source in os.listdir(song_path)]
             min_duration = min([info['duration'] for info in map(load_info, sources)])
             self.min_durations[dir] = min_duration
@@ -163,7 +171,7 @@ StaticStemDataset
         vocals.wav, other.wav, mix.wav. 
     @return
         returns a stem and mix pair
-        shape = (1, L), (1, L)
+        shape = (1, L), (1, L) = (mix, target)
 """
 class StaticStemDataset(Dataset): 
     def __init__(
@@ -176,20 +184,20 @@ class StaticStemDataset(Dataset):
         self.root = root 
         self.target_file = target_file
         self.interference_files = interference_files
-        self.track_paths = [os.path.join(self.root, p) for p in os.listdir(self.root)]
+        self.track_paths = [os.path.join(self.root, p) for p in tqdm(os.listdir(self.root), leave=False)]
 
     def __len__(self) -> int: 
         return len(self.track_paths)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]: 
-        cur_path = os.path.join(self.root, self.track_paths[idx])
+        cur_path = self.track_paths[idx]
         target_decoder = AudioDecoder(os.path.join(cur_path, self.target_file))
-        target_audio = target_decoder[:]
+        target_audio = target_decoder.get_all_samples().data
 
         mix = [target_audio]
         for file in self.interference_files: 
             file_decoder = AudioDecoder(os.path.join(cur_path, file))
-            mix.append(file_decoder[:])
+            mix.append(file_decoder.get_all_samples().data)
 
         mix_audio = torch.stack(mix)
         mix_audio = mix_audio.sum(dim=0)
@@ -204,7 +212,8 @@ def verify_dynamic_dataset(test_dataset: DynamicStemDataset, break_length: int =
         batch_size=6
     )
 
-    for i, x, y in enumerate(test_dataloader): 
+    for i, b in enumerate(test_dataloader): 
+        x, y = b
         print(f"target has shape {x.shape}, stems have shape {y.shape}")
         if i > break_length: break
 
@@ -214,10 +223,11 @@ def verify_dynamic_dataset(test_dataset: DynamicStemDataset, break_length: int =
 def verify_static_dataset(test_dataset: StaticStemDataset, break_length: int = 10): 
     test_dataloader = DataLoader(
         dataset=test_dataset, 
-        batch_size=6
+        batch_size=1
     )
 
-    for i, x, y in enumerate(test_dataloader): 
+    for i, b in enumerate(test_dataloader): 
+        x, y = b
         print(f"target has shape {x.shape}, stems have shape {y.shape}")
         if i > break_length: break
 
@@ -229,6 +239,7 @@ class Metrics():
 
     def signal_to_distortion_ratio(self): 
         pass
+
 
 def main(): 
     test_dynamic_dataset = DynamicStemDataset(
