@@ -10,9 +10,11 @@ NOTES:
 
 import torch 
 import torch.nn as nn
+import torch.nn.functional as fn
+from torch.nn.modules.normalization.RMSNorm import RMSNorm
 
 """
-RotaryEmbeddings
+RotaryEmbedding
 
 @brief: 
     A module to apply optimized rotary embeddings for use in RoFormer
@@ -29,7 +31,7 @@ RotaryEmbeddings
     cache (max_seq_len, dim//2, 2): a buffer containing all sin and cos pairs of frequency values for 
     each possible index. cache[..., 0] = cos values, cache[..., 1] = sin values. 
 """
-class RotaryEmbeddings(nn.Module): 
+class RotaryEmbedding(nn.Module): 
     def __init__(
         self, 
         max_seq_len: int, 
@@ -80,9 +82,206 @@ class RotaryEmbeddings(nn.Module):
         out = torch.stack([val1, val2], dim=-1).reshape(x.shape)
         return out
 
+"""
+RoFormerLayer
+"""
+class RoFormerLayer(nn.Module): 
+    def __init__(
+        self, 
+        num_heads: int, 
+        d_model: int, 
+        max_seq_len: int, 
+        dropout: float = 0.1
+    ) -> None: 
+        super().__init__()
+        self.num_heads = num_heads
+        self.d_model = d_model
+        self.max_seq_len = max_seq_len
+        self.dropout = dropout
 
+        assert(self.d_model % self.num_heads == 0)
+        self.head_dim = self.d_model // self.num_heads
+
+        self.rope_layer = RotaryEmbedding(max_seq_len, self.head_dim)
+        self.qkv_proj = nn.Linear(in_features=d_model, out_features=3*d_model)
+        self.rms_norm1 = RMSNorm(d_model)
+        self.rms_norm2 = RMSNorm(d_model)
+
+        #fully connect layers
+        self.fc1 = nn.Sequential(
+            nn.Linear(in_features=d_model, out_features=d_model), 
+            nn.Dropout(self.dropout)
+        )
+        self.fc2 = nn.Sequential(
+            nn.Linear(in_features=d_model, out_features=d_model), 
+            nn.GELU(), 
+            nn.Dropout(self.dropout)
+        )
+        self.fc3 = nn.Sequential(
+            nn.Linear(in_features=d_model, out_features=d_model), 
+            nn.Dropout(self.dropout)
+        )
+
+
+    """
+    forward
+        @brief: 
+        @parms: 
+            x: (B, seq_len, d_model)
+        @return: 
+            torch.Tensor: (B, seq_len, d_model)
+    """
+    def forward(self, x: torch.Tensor) -> torch.Tensor: 
+        norm1 = self.rms_norm1(x)
+
+        proj = self.qkv_proj(norm1)
+        proj_q, proj_k, proj_v = torch.chunk(proj, 3, dim=-1)
+
+        """
+        (B, seq_len, d_model) 
+        -> (B, seq_len, num_heads, d_head) 
+        -> (B, num_heads, seq_len, d_head)
+        """
+        proj_q = proj_q.view((*x.shape[:2], self.num_heads, self.head_dim)).transpose(1, 2)
+        proj_k = proj_k.view((*x.shape[:2], self.num_heads, self.head_dim)).transpose(1, 2)
+        proj_v = proj_v.view((*x.shape[:2], self.num_heads, self.head_dim)).transpose(1, 2)
+
+        rope_q, rope_k = self.rope_layer(proj_q), self.rope_layer(proj_k)
+
+        attention = (
+            fn.scaled_dot_product_attention(
+                rope_q, rope_k, proj_v, dropout=self.dropout
+            )
+        )
+
+        attention = attention.transpose(1, 2).contiguous().view(x.shape)
+
+        ff1 = self.fc1(attention)
+        residual1 = ff1 + x
+
+        norm2 = self.rms_norm2(residual1)
+        ff2 = self.fc2(norm2)
+        ff3 = self.fc3(ff2)
+        residual2 = residual1 + ff3
+
+        return residual2
+
+"""
+STFTModule
+
+@brief: 
+    a module to compute the STFT over multi-channel audio. 
+    This module does not handle the necessary reshaping for
+    passing to MLPs as this must be done after band splitting. 
+"""
+class STFTModule(nn.Module): 
+    def __init__(
+        self, 
+        n_fft: int, 
+        hop_length: int, 
+        win_length: int, 
+        channels: int = 2,
+        window: str = "hann_window"
+    ) -> None: 
+        super().__init__()
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        self.win_length = win_length
+        self.channels = 2
+        
+        if window == "hann_window":
+            self.window_fn = torch.hann_window
+        else:
+            raise ValueError
+
+    """
+    @params: 
+        x: (B, channels, L)
+    @return: 
+        a real tensor where out[..., 0] is the real part and
+        out[..., 1] is the imaginary part. (B, channels, n_fft, L, 2) 
+    """
+    def forward(self, x: torch.Tensor) -> torch.Tensor: 
+        B, C, L = x.shape
+        x = torch.view(-1, L) #flatten into batches
+        #(B, n_fft, L)
+        complex_fft = torch.stft(
+            x, 
+            self.n_fft, 
+            hop_length=self.hop_length
+            win_length=self.win_length
+            window=self.window_fn, 
+            center=True,
+            return_complex=True
+        )
+
+        rebatched = complex_fft.view(B, C, self.n_fft, L)
+        return torch.view_as_real(complex_fft)
+
+"""
+BandSplitModule
+
+@brief: 
+    a module to split STFT input into subbands
+"""
+class BandSplitModule(nn.Module): 
+    def __init__(
+        self, 
+        hidden_dim: int,
+        band_dims: list[int],
+        channels: int = 2
+    ) -> None: 
+        super().__init__()
+
+        self.hidden_dim = hidden_dim
+        self.bands = bands
+        
+        self.mlps = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(b_dim, hidden_dim), nn.RMSNorm(hidden_dim)
+                ) for b_dim in band_dims            
+            ]
+        )
+
+    """
+    @params: 
+        x: (B, channels, n_fft, L, 2) a tensor containing real and 
+        imaginary components. 
+    @returns: 
+        (B, L, num_bands, hidden_dim)
+    """
+    def forward(self, x: torch.Tensor) -> torch.Tensor: 
+        splits = torch.split(x, self.band_dims, dim=2)
+        splits = x.view()
+        #finish writing
+
+
+class MaskEstimationModule(nn.Module): 
+    def __init__(self): 
+        super().__init__()
+        pass
+
+    def forward(): 
+        pass
 
 class BSRoformer(nn.Module): 
+    def __init__(self): 
+        super().__init__()
+        pass
+
+    def forward(): 
+        pass
+
+class MAELoss(nn.Module): 
+    def __init__(self): 
+        super().__init__()
+        pass
+
+    def forward(): 
+        pass
+
+def ContinousDPOLoss(nn.Module): 
     def __init__(self): 
         super().__init__()
         pass
