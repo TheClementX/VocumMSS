@@ -150,7 +150,7 @@ class RoFormerLayer(nn.Module):
 
         attention = (
             fn.scaled_dot_product_attention(
-                rope_q, rope_k, proj_v, dropout=self.dropout
+                rope_q, rope_k, proj_v, dropout=self.dropout if self.training else 0
             )
         )
 
@@ -180,97 +180,222 @@ class STFTModule(nn.Module):
         n_fft: int, 
         hop_length: int, 
         win_length: int, 
-        channels: int = 2,
+        channels: int = 1,
         window: str = "hann_window"
     ) -> None: 
         super().__init__()
         self.n_fft = n_fft
         self.hop_length = hop_length
         self.win_length = win_length
-        self.channels = 2
+        self.channels = channels
         
         if window == "hann_window":
-            self.window_fn = torch.hann_window
+            window_fn = torch.hann_window(self.win_length)
         else:
-            raise ValueError
+            raise ValueError("unsupported window function")
+        self.register_buffer("window_fn", window_fn, persistent=False)
 
     """
     @params: 
         x: (B, channels, L)
     @return: 
         a real tensor where out[..., 0] is the real part and
-        out[..., 1] is the imaginary part. (B, channels, n_fft, L, 2) 
+        out[..., 1] is the imaginary part. (B, channels, F, L_fft, 2). 
+        notice that F = n_fft/2 + 1 so the effective spectrogram 
+        size is half n_fft. 
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
         B, C, L = x.shape
-        x = torch.view(-1, L) #flatten into batches
-        #(B, n_fft, L)
+        x = x.view(-1, L) #flatten into batches
         complex_fft = torch.stft(
             x, 
             self.n_fft, 
-            hop_length=self.hop_length
-            win_length=self.win_length
+            hop_length=self.hop_length,
+            win_length=self.win_length,
             window=self.window_fn, 
             center=True,
             return_complex=True
         )
 
-        rebatched = complex_fft.view(B, C, self.n_fft, L)
-        return torch.view_as_real(complex_fft)
+        _, F, L_fft = complex_fft.shape
+        rebatched = complex_fft.view(B, C, F, L_fft)
+        return torch.view_as_real(rebatched)
 
 """
 BandSplitModule
 
 @brief: 
-    a module to split STFT input into subbands
+    a module to split STFT input into subbands. The module splits
+    out bands of frequencies based on the band_dims argument and 
+    projects each band to an equivalent hidden_dim.
+@pre: 
+    assumes sum(band_dims) = fft_dim
+@params: 
+    hidden_dim: the latent dimension for projection
+    band_dims: the list of band dimension
+    channels: the number of channels
 """
 class BandSplitModule(nn.Module): 
     def __init__(
         self, 
         hidden_dim: int,
         band_dims: list[int],
-        channels: int = 2
+        channels: int = 1
     ) -> None: 
         super().__init__()
 
         self.hidden_dim = hidden_dim
-        self.bands = bands
+        self.band_dims = band_dims
+        self.channels = channels
         
-        self.mlps = nn.ModuleList(
-            [
-                nn.Sequential(
-                    nn.Linear(b_dim, hidden_dim), nn.RMSNorm(hidden_dim)
-                ) for b_dim in band_dims            
-            ]
+        self.mlps = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(b_dim*2 *self.channels, self.hidden_dim), 
+                nn.RMSNorm(self.hidden_dim)
+            ) for b_dim in self.band_dims            
+        ])
+
+    """
+    @params: 
+        x: (B, channels, F, L, 2) a tensor containing real and 
+        imaginary components. 
+    @returns: 
+        (B, bands, L, hidden_dim)
+    """
+    def forward(self, x: torch.Tensor) -> torch.Tensor: 
+        #(B, L, F, chan*2)
+        flat = x.permute((0, 3, 2, 1, 4)).flatten(start_dim=3)
+        #(B, L, b_dim, chan*2) x num_bands
+        splits = torch.split(flat, self.band_dims, dim=2)
+        
+        latent_bands = []
+        for i, mlp in enumerate(self.mlps): 
+            #(B, L, b_dim*chan*2)
+            fft_flat = splits[i].flatten(start_dim=2)
+            #(B, L, hidden_dim)
+            latent_bands.append(mlp(fft_flat))
+
+        #(B, bands, L, hidden_dim)
+        return torch.stack(latent_bands, dim=1)
+
+"""
+MaskEstimationMLP
+
+@brief: 
+    a simple class to create the mlp for mask estimation
+NOTE: 
+    there is an extra factor of 2 in the final linear layer to 
+    acount for GLU halving operation. 
+"""
+class MaskEstimationMLP(nn.Module): 
+    def __init__(
+        self, 
+        band_dim: int, 
+        hidden_dim: int, 
+        channels: int = 1
+    ) -> None: 
+        super().__init__()
+        self.band_dim = band_dim
+        self.hidden_dim = hidden_dim
+        self.channels = channels
+
+        self.mlp = nn.Sequential(
+            nn.RMSNorm(self.hidden_dim), 
+            nn.Linear(self.hidden_dim, self.hidden_dim), 
+            nn.Tanh(), 
+            nn.Linear(self.hidden_dim, self.band_dim*4*self.channels), 
+            nn.GLU()
         )
 
     """
     @params: 
-        x: (B, channels, n_fft, L, 2) a tensor containing real and 
-        imaginary components. 
+        x = (B, L, hidden_dim)
     @returns: 
-        (B, L, num_bands, hidden_dim)
+            (B, L, b_dim*2*channels)
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
-        splits = torch.split(x, self.band_dims, dim=2)
-        splits = x.view()
-        #finish writing
+        return self.mlp(x)
 
+"""
+MaskEstimationModule
 
+@brief: 
+    the module used for estimating masks from latent feature
+    representations. 
+"""
 class MaskEstimationModule(nn.Module): 
-    def __init__(self): 
+    def __init__(
+        self, 
+        hidden_dim: int, 
+        band_dims: list[int], 
+        channels: int = 1
+    ) -> None: 
         super().__init__()
-        pass
+        self.hidden_dim = hidden_dim
+        self.band_dims = band_dims
+        self.channels = channels
+        
+        self.mlps = nn.ModuleList([
+            nn.Sequential(
+                MaskEstimationMLP(b_dim, self.hidden_dim, channels=self.channels)
+            ) for b_dim in self.band_dims            
+        ])
 
-    def forward(): 
-        pass
+    """
+    @params: 
+        x = (B, bands, L, hidden_dim) 
+    @return: 
+        The estimated real valued cIRM tensor for multiplication with original spectrogram.
+        (B, channels, F, L, 2) NOTE: This is the shape of the original real valued spectrogram
+    """
+    def forward(self, x: torch.Tensor) -> torch.Tensor: 
+        #(B, L, hidden_dim)
+        B, _, L, _ = x.shape
+        #(B, 1, L, b_dim) x num_bands
+        latent_bands = torch.chunk(x, len(self.band_dims), dim=1)
 
+        mask_bands = []
+        for i, mlp in enumerate(self.mlps): 
+            b_dim = self.band_dims[i]
+            #(B, L, b_dim*2*channels)
+            band_mask = mlp(latent_bands[i].squeeze(1))
+            band_mask = band_mask.reshape((B, L, b_dim, -1, 2))
+            #(B, C, b_dim, L, 2)
+            band_mask = band_mask.permute((0, 3, 2, 1, 4))
+            mask_bands.append(band_mask)
+
+        mask = torch.cat(mask_bands, dim=2)
+        return mask
+
+"""
+BSRoformer: 
+    NOTE: cIRM is done with actual complex mutliplication
+"""
 class BSRoformer(nn.Module): 
-    def __init__(self): 
-        super().__init__()
-        pass
+    def __init__(
+        self, 
+        band_dims: list[int], 
+        num_heads: int, 
+        hidden_dim: int, 
+        max_seq_len: int, 
+        n_fft: int = 2048, 
+        hop_length: int = 441, #10ms
+        window_len: int = 2048, 
+        channels: int = 1
+        window_fn: str = "hann_window", 
+        dropout: float = 0.1
 
-    def forward(): 
+    ) -> None: 
+        super().__init__()
+
+    
+    """
+    @params: 
+        the minibatch of input mixes
+    @returns: 
+        the mini batch of target stem
+    """
+    def forward(self, x: torch.Tensor) -> torch.Tensor: 
         pass
 
 class MAELoss(nn.Module): 
