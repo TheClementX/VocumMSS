@@ -507,14 +507,23 @@ class BSRoformer(nn.Module):
 
 """
 MAELoss
+
+@brief: 
+    This module computes a multi resolution MAE loss between 
+    predicted and target spectrograms. A fixed hop lenght is used
+    to ensure matching sizes. This creates a trade off between overlap
+    and fixed sizes. It could be worth while to explore an alternative
+    loss function without this characteristic. 
+
+    L2 norm has been selected as the norm to be used. 
+NOTE: the window length and n_fft are the same in this context. 
 """
 class MAELoss(nn.Module): 
     def __init__(
         self, 
-        n_fft: int, 
         hop_length: int = 147, 
-        resolutions: list[int] = [4096, 2048, 1024, 512, 256]
-        channels: int = 1
+        resolutions: list[int] = [4096, 2048, 1024, 512, 256], 
+        channels: int = 1, 
         window: str = "hann_window" 
     ) -> None: 
         super().__init__()
@@ -523,10 +532,10 @@ class MAELoss(nn.Module):
             STFTModule(
                 n_fft, 
                 hop_length, 
-                win_length, 
+                n_fft, 
                 channels=channels
                 window=window
-            ) for win_length in resolutions
+            ) for n_fft in resolutions
         ])
 
     """
@@ -536,14 +545,21 @@ class MAELoss(nn.Module):
     @params: 
         predicted_audio (B, channels, L), target_audio (B, channels, L)
     @returns
+    NOTE: move to b and channel dimension as 1
     """
     def forward(
+        self, 
         predicted_audio: torch.Tensor, 
         target_audio: torch.Tensor
     ) -> torch.Tensor: 
-        wav_dif = target_audio - predicted_audio
-        #(B)
-        l2_wavform = torch.linalg.vector_norm(wav_dif, ord=2, dim=-1)
+        #combine batch and channel Bc = B * channels
+        L = predicted_audio.shape[-1]
+        l2_pred_aud = predicted_audio.view(-1, L)
+        l2_tar_aud = target_audio.view(-1, L)
+
+        #(B*chan)
+        wav_dif = l2_tar_aud - l2_pred_aud
+        l2_wavform = torch.linalg.vector_norm(wav_dif, ord=2, dim=1)
 
         tar_spectrograms = []
         pred_spectrograms = []
@@ -551,15 +567,15 @@ class MAELoss(nn.Module):
             tar_spectrograms.append(torch.view_as_complex(transform(target_audio)))
             pred_spectrograms.append(torch.view_as_complex(transform(predicted_audio)))
 
-        #(S, B, F, L)
+        #(S, B, channels, F, L)
         stacked_tar = torch.stack(tar_spectrograms, dim=0)
         stacked_pred = torch.stack(pred_spectrograms, dim=0)
         
         speck_dif = stacked_tar - stacked_pred
-        l2_spectrogram = torch.linalg.vector_norm(speck_dif, ord=2, dim=(2, 3))
-        l2_spectrogram = l1_spectrogam.sum(dim=0)
+        l2_spectrogram = torch.linalg.vector_norm(speck_dif, ord=2, dim=(3, 4))
+        l2_spectrogram = l2_spectrogam.sum(dim=0).view(-1) #(B*channels)
 
-        loss = l2_waveform + l2_spectrogram
+        loss = l2_wavform + l2_spectrogram
         return loss.mean()
 
 
