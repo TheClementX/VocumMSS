@@ -125,11 +125,12 @@ class RoFormerLayer(nn.Module):
 
     """
     forward
-        @brief: 
         @parms: 
-            x: (B, seq_len, d_model)
+            x: (B, seq_len, d_model) for the application of the 
+            BSRoformer use must collapse the unused dimension into the
+            batch dimension. 
         @return: 
-            torch.Tensor: (B, seq_len, d_model)
+            torch.Tensor: (B, ..., seq_len, d_model)
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
         norm1 = self.rms_norm1(x)
@@ -206,6 +207,8 @@ class STFTModule(nn.Module):
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
         B, C, L = x.shape
+        x = x.contigous()
+
         x = x.view(-1, L) #flatten into batches
         complex_fft = torch.stft(
             x, 
@@ -220,6 +223,59 @@ class STFTModule(nn.Module):
         _, F, L_fft = complex_fft.shape
         rebatched = complex_fft.view(B, C, F, L_fft)
         return torch.view_as_real(rebatched)
+
+"""
+iSTFTModule
+
+@brief: 
+    a module to compute the iSTFT over multi-channel spectrograms.
+    This module is meant to be an inverse of the STFTModule. 
+"""
+class iSTFTModule(nn.Module): 
+    def __init__(
+        self, 
+        n_fft: int, 
+        hop_length: int, 
+        win_length: int, 
+        channels: int = 1,
+        window: str = "hann_window"
+    ) -> None: 
+        super().__init__()
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        self.win_length = win_length
+        self.channels = channels
+        
+        if window == "hann_window":
+            window_fn = torch.hann_window(self.win_length)
+        else:
+            raise ValueError("unsupported window function")
+        self.register_buffer("window_fn", window_fn, persistent=False)
+
+    """
+    @params: 
+        x: (B, channels, F, L_fft) a complex valued ctensor where the last
+        dimension is an imaginary number
+    @return: 
+        a batch of raw audio (B, channels, L)
+    """
+    def forward(self, x: torch.Tensor, length: int) -> torch.Tensor: 
+        B, chan, F, L_fft, _ = x.shape
+        x = x.contigous()
+#         c_spectrogram = torch.view_as_complex(x)
+        c_spectrogram = c_spectrogram.view(-1, F, L_fft)
+        audio = torch.istft(
+            c_spectrogram, 
+            self.n_fft, 
+            hop_length=self.hop_length,
+            win_length=self.win_length,
+            window=self.window_fn, 
+            center=True,
+            length=length
+        )
+
+        rebatched = audio.view(B, chan, -1)
+        return rebatched
 
 """
 BandSplitModule
@@ -257,10 +313,10 @@ class BandSplitModule(nn.Module):
 
     """
     @params: 
-        x: (B, channels, F, L, 2) a tensor containing real and 
+        x: (B, channels, F, L_fft, 2) a tensor containing real and 
         imaginary components. 
     @returns: 
-        (B, bands, L, hidden_dim)
+        (B, bands, L_fft, hidden_dim)
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
         #(B, L, F, chan*2)
@@ -343,10 +399,10 @@ class MaskEstimationModule(nn.Module):
 
     """
     @params: 
-        x = (B, bands, L, hidden_dim) 
+        x = (B, bands, L_fft, hidden_dim) 
     @return: 
         The estimated real valued cIRM tensor for multiplication with original spectrogram.
-        (B, channels, F, L, 2) NOTE: This is the shape of the original real valued spectrogram
+        (B, channels, F, L_fft, 2) NOTE: This is the shape of the original real valued spectrogram
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
         #(B, L, hidden_dim)
@@ -378,25 +434,73 @@ class BSRoformer(nn.Module):
         num_heads: int, 
         hidden_dim: int, 
         max_seq_len: int, 
+        num_layers: int = 6,
         n_fft: int = 2048, 
         hop_length: int = 441, #10ms
-        window_len: int = 2048, 
+        win_length: int = 2048, 
         channels: int = 1
-        window_fn: str = "hann_window", 
+        window: str = "hann_window", 
         dropout: float = 0.1
-
     ) -> None: 
         super().__init__()
 
+        self.stft_layer = STFTModule(n_fft, hop_length, win_length, channels, window)
+        self.istft_layer = iSTFTModule(n_fft, hop_length, win_length, channels, window)
+        self.band_splitter = BandSplitModule(hidden_dim, band_dims, channels)
+        self.mask_estimator = MaskEstimationModule(hidden_dim, band_dims, channels)
+
+        self.time_backbone = nn.ModuleList([
+            RoformerLayer(
+                num_heads, hidden_dim, max_seq_len, dropout
+            ) for _ in range(self.num_layers)
+        ])
+
+        self.band_backbone = nn.ModuleList([
+            RoformerLayer(
+                num_heads, hidden_dim, max_seq_len, dropout
+            ) for _ in range(self.num_layers)
+        ])
     
     """
     @params: 
-        the minibatch of input mixes
+        x: (B, channels, L)
     @returns: 
-        the mini batch of target stem
+        the mini batch of target stems (B, channels, L)
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
-        pass
+        l = x.shape[-1]
+        #(B, channels, F, L_fft, 2)
+        spectrograms = stft_layer(x)
+        #(B, bands, L_fft, hidden_dim)
+        latents = self.band_splitter(spectrograms)
+
+        B, bands, L_fft, hidden_dim = latents.shape
+        for t_layer, b_layer in zip(self.time_backbone, self.band_backbone)
+            #Roformer over time
+            latents = latents.view(B*bands, L_fft, hidden_dim)
+            t_latents = t_layer(latents)
+
+            #Roformer over bands
+            t_latents = t_latents.view(B, bands, L_fft, hidden_dim)
+            t_latents = t_latents.transpose(1, 2).contigous()
+            t_latents = t_latents.view(-1, bands, hidden_dim)
+            b_latents = b_layer(t_latents)
+            
+            #final latents reshape -> (B, bands, L_fft, hidden_dim)
+            b_latents = b_latents.view(B, L_fft, bands, hidden_dim)
+            latents = b_latents.transpose(1, 2).contigous()
+
+        #(B, channels, F, L_fft, 2)
+        mask = self.mask_estimator(latents)
+        #(B, channels, F, L_fft)
+        mask = torch.view_as_complex(mask)
+        spectrogram = torch.view_as_complex(spectrograms)
+
+        predicted_spectrogram = mask * spectrogram
+        predicted_audio = self.istft_layer(predicted_spectrogram, l)
+
+        return predicted_audio
+
 
 class MAELoss(nn.Module): 
     def __init__(self): 
