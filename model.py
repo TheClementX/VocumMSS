@@ -4,8 +4,6 @@ model.py
 The model classes to implement the various parts of Band Split Roformer 
 and other trained models.   
 
-NOTES: 
-    -> 
 """
 
 import torch 
@@ -197,6 +195,10 @@ class STFTModule(nn.Module):
         self.register_buffer("window_fn", window_fn, persistent=False)
 
     """
+    @brief: 
+        this operation takes a batch of audio with channels and computes
+        the stft for each channel make a batch of channeled spectrograms
+        for each input audio. 
     @params: 
         x: (B, channels, L)
     @return: 
@@ -438,11 +440,12 @@ class BSRoformer(nn.Module):
         n_fft: int = 2048, 
         hop_length: int = 441, #10ms
         win_length: int = 2048, 
-        channels: int = 1
+        channels: int = 1,
         window: str = "hann_window", 
         dropout: float = 0.1
     ) -> None: 
         super().__init__()
+        self.num_layers = num_layers
 
         self.stft_layer = STFTModule(n_fft, hop_length, win_length, channels, window)
         self.istft_layer = iSTFTModule(n_fft, hop_length, win_length, channels, window)
@@ -451,13 +454,13 @@ class BSRoformer(nn.Module):
 
         self.time_backbone = nn.ModuleList([
             RoformerLayer(
-                num_heads, hidden_dim, max_seq_len, dropout
+                num_heads, hidden_dim, max_seq_len, dropout=dropout
             ) for _ in range(self.num_layers)
         ])
 
         self.band_backbone = nn.ModuleList([
             RoformerLayer(
-                num_heads, hidden_dim, max_seq_len, dropout
+                num_heads, hidden_dim, max_seq_len, dropout=dropout
             ) for _ in range(self.num_layers)
         ])
     
@@ -470,12 +473,12 @@ class BSRoformer(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
         l = x.shape[-1]
         #(B, channels, F, L_fft, 2)
-        spectrograms = stft_layer(x)
+        spectrograms = self.stft_layer(x)
         #(B, bands, L_fft, hidden_dim)
         latents = self.band_splitter(spectrograms)
 
         B, bands, L_fft, hidden_dim = latents.shape
-        for t_layer, b_layer in zip(self.time_backbone, self.band_backbone)
+        for t_layer, b_layer in zip(self.time_backbone, self.band_backbone):
             #Roformer over time
             latents = latents.view(B*bands, L_fft, hidden_dim)
             t_latents = t_layer(latents)
@@ -488,7 +491,7 @@ class BSRoformer(nn.Module):
             
             #final latents reshape -> (B, bands, L_fft, hidden_dim)
             b_latents = b_latents.view(B, L_fft, bands, hidden_dim)
-            latents = b_latents.transpose(1, 2).contigous()
+            latents = b_latents.transpose(1, 2).contiguous()
 
         #(B, channels, F, L_fft, 2)
         mask = self.mask_estimator(latents)
@@ -502,13 +505,63 @@ class BSRoformer(nn.Module):
         return predicted_audio
 
 
+"""
+MAELoss
+"""
 class MAELoss(nn.Module): 
-    def __init__(self): 
+    def __init__(
+        self, 
+        n_fft: int, 
+        hop_length: int = 147, 
+        resolutions: list[int] = [4096, 2048, 1024, 512, 256]
+        channels: int = 1
+        window: str = "hann_window" 
+    ) -> None: 
         super().__init__()
-        pass
 
-    def forward(): 
-        pass
+        self.transforms = nn.ModuleList([
+            STFTModule(
+                n_fft, 
+                hop_length, 
+                win_length, 
+                channels=channels
+                window=window
+            ) for win_length in resolutions
+        ])
+
+    """
+    @brief: 
+        computes the average MAE loss over the batch. 
+        NOTE: must ensure this actually uses the L1 norm and not L2 norm
+    @params: 
+        predicted_audio (B, channels, L), target_audio (B, channels, L)
+    @returns
+    """
+    def forward(
+        predicted_audio: torch.Tensor, 
+        target_audio: torch.Tensor
+    ) -> torch.Tensor: 
+        wav_dif = target_audio - predicted_audio
+        #(B)
+        l2_wavform = torch.linalg.vector_norm(wav_dif, ord=2, dim=-1)
+
+        tar_spectrograms = []
+        pred_spectrograms = []
+        for transform in self.transforms: 
+            tar_spectrograms.append(torch.view_as_complex(transform(target_audio)))
+            pred_spectrograms.append(torch.view_as_complex(transform(predicted_audio)))
+
+        #(S, B, F, L)
+        stacked_tar = torch.stack(tar_spectrograms, dim=0)
+        stacked_pred = torch.stack(pred_spectrograms, dim=0)
+        
+        speck_dif = stacked_tar - stacked_pred
+        l2_spectrogram = torch.linalg.vector_norm(speck_dif, ord=2, dim=(2, 3))
+        l2_spectrogram = l1_spectrogam.sum(dim=0)
+
+        loss = l2_waveform + l2_spectrogram
+        return loss.mean()
+
 
 def ContinousDPOLoss(nn.Module): 
     def __init__(self): 
