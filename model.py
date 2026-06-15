@@ -350,6 +350,7 @@ class MaskEstimationMLP(nn.Module):
         self, 
         band_dim: int, 
         hidden_dim: int, 
+        fc_multiplier: int = 4, 
         channels: int = 1
     ) -> None: 
         super().__init__()
@@ -359,9 +360,9 @@ class MaskEstimationMLP(nn.Module):
 
         self.mlp = nn.Sequential(
             nn.RMSNorm(self.hidden_dim), 
-            nn.Linear(self.hidden_dim, self.hidden_dim), 
+            nn.Linear(self.hidden_dim, fc_multiplier*self.hidden_dim), 
             nn.Tanh(), 
-            nn.Linear(self.hidden_dim, self.band_dim*4*self.channels), 
+            nn.Linear(fc_multiplier*self.hidden_dim, self.band_dim*4*self.channels), 
             nn.GLU()
         )
 
@@ -386,6 +387,7 @@ class MaskEstimationModule(nn.Module):
         self, 
         hidden_dim: int, 
         band_dims: list[int], 
+        fc_multiplier: int = 4,
         channels: int = 1
     ) -> None: 
         super().__init__()
@@ -395,7 +397,9 @@ class MaskEstimationModule(nn.Module):
         
         self.mlps = nn.ModuleList([
             nn.Sequential(
-                MaskEstimationMLP(b_dim, self.hidden_dim, channels=self.channels)
+                MaskEstimationMLP(
+                    b_dim, self.hidden_dim, fc_multiplier=fc_multiplier, channels=self.channels
+                )
             ) for b_dim in self.band_dims            
         ])
 
@@ -440,6 +444,7 @@ class BSRoformer(nn.Module):
         n_fft: int = 2048, 
         hop_length: int = 441, #10ms
         win_length: int = 2048, 
+        fc_multiplier: int = 4, 
         channels: int = 1,
         window: str = "hann_window", 
         dropout: float = 0.1
@@ -450,7 +455,9 @@ class BSRoformer(nn.Module):
         self.stft_layer = STFTModule(n_fft, hop_length, win_length, channels, window)
         self.istft_layer = iSTFTModule(n_fft, hop_length, win_length, channels, window)
         self.band_splitter = BandSplitModule(hidden_dim, band_dims, channels)
-        self.mask_estimator = MaskEstimationModule(hidden_dim, band_dims, channels)
+        self.mask_estimator = MaskEstimationModule(
+            hidden_dim, band_dims, fc_multiplier, channels
+        )
 
         self.time_backbone = nn.ModuleList([
             RoformerLayer(

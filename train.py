@@ -14,6 +14,8 @@ from torch.utils.data import DataLoader
 from torch.amp import GradScaler
 from tqdm import tqdm
 from torchmetrics.audio import SignalDistortionRatio
+import os
+import torch.nn.functional as f
 
 """
 AverageMeter
@@ -71,7 +73,7 @@ save_train_state
 
 @brief: 
     Used for checkpointing training state after
-    each epoch. 
+    each epoch. Requires a save directory
 """
 def save_train_state(
     model: nn.Module,  
@@ -87,14 +89,14 @@ def save_train_state(
         "scheduler_state_dict" : scheduler.state_dict(), 
         "metric" : metric, 
         "epoch" : epoch, 
-    }, path)
+    }, os.path.join(path, 'train_state.pth'))
 
 """
 load_train_state
 
 @breif: 
     loads a saved training checkpoint and returns the current 
-    epoch.
+    epoch. Requires a save file in .pth format
 @return: 
     the epoch and the metric dictionary
 """
@@ -113,9 +115,10 @@ def load_train_state(
 
 def save_model_state(
     model: nn.Module, 
+    name: str, 
     path: str
 ) -> None:
-    torch.save(model.state_dict(), path)
+    torch.save(model.state_dict(), os.path.join(path, name))
 
 def load_model_state(
     model: nn.Module, 
@@ -131,7 +134,7 @@ train_epoch
     Trains one epoch utilizing autocasting and gradscaling. 
 @returns 
     A dictionary containingn the final lr (lr), the average epoch loss
-    (avg_loss), and the peak memory usage (peak_mem)
+    (train_avg_loss), and the peak memory usage (train_peak_mem)
 """
 def train_epoch(
     model: nn.Module, 
@@ -197,12 +200,67 @@ def train_epoch(
     if not batch_scheduler: scheduler.step()
 
     metrics = {
-        "avg_loss": loss_meter.avg, 
-        "peak_mem": peak_mem, 
+        "train_avg_loss": loss_meter.avg, 
+        "train_peak_mem": peak_mem, 
         "lr": optimizer.param_groups[0]['lr'], 
     }
 
     return metrics
+
+"""
+run_inference
+
+@brief: 
+    overlap and average function to demix an entire 
+    mixed song. use pytorches fold and unfold functionality
+    to perform this operation. This operation is not batched
+    and only happens on 1 example at a time. 
+"""
+def run_inference_ola(
+    model: nn.Module, 
+    mix: torch.Tensor, 
+    chunk_size: int = 441000, 
+    hop_size: int = 220500, 
+    batch_size: int = 8
+) -> torch.Tensor: 
+
+    channels, seq_len = mix.shape
+    pad_len = chunk_size - (seq_len % hop_size)
+    if pad_len > 0: 
+        mix = f.pad(mix, (0, pad_len))
+
+    #(channels, num_chunks, chunk_size)
+    chunks = mix.unfold(dimension=-1, size=chunk_size, step=hop_size)
+    chunks = chunks.permute(1, 0, 2)
+    mini_batches = torch.split(chunks,batch_size, dim=0)
+
+    #window must be broadcastable
+    window = torch.hann_window(chunk_size, device=mix.device).view(1, 1, -1)
+    output_buffer = torch.zeros_like(mix)
+    norm_buffer = torch.zeros_like(mix)
+
+    chunk_idx = 0
+    for batch in mini_batches: 
+        processed = model(batch)
+        windowed = processed * window
+
+        for i in range(batch.shape[0]): 
+            start_idx = chunk_idx * hop_size
+            end_idx = start_idx + chunk_size
+
+            output_buffer[..., start_idx:end_idx] += windowed[i]
+            norm_buffer[..., start_idx:end_idx] += window.squeeze(0)
+            chunk_idx += 1
+    
+    norm_buffer = torch.where(
+        norm_buffer > 1e-8, 
+        norm_buffer, 
+        torch.ones_like(norm_buffer)
+    )
+
+    output = output_buffer / norm_buffer
+    #final output has padding stripped. 
+    return output[..., :seq_len]
 
 """
 validate_epoch
@@ -210,8 +268,11 @@ validate_epoch
 @breif: 
     Validates one epoch using SDR
 @returns 
-    A dictionary containingn the average validation loss (avg_loss), 
-    the average SDR (avg_sdr), and the peak memory usage (peak_mem)
+    A dictionary containingn the average validation loss (val_avg_loss), 
+    the average SDR (avg_sdr), and the peak memory usage (val_peak_mem)
+
+NOTE: need an inference function that applies the BSRoformer model 
+across a whole track. 
 """
 def validate_epoch(
     model: nn.Module, 
@@ -234,16 +295,22 @@ def validate_epoch(
     current_mem = 0
     peak_mem = 0
     for example in progress: 
-        targets, mix = example
-        targets, mix = targets.to(device), mix.to(device)
+        target, mix = example
+        target, mix = targets.to(device), mix.to(device)
 
         #mixed precision calculate loss
         with torch.amp.autocast(device_type=device):
             with torch.inference_mode(): 
-                predictions = model(mix)
-                loss = criterion(predictions, targets)
+                prediction = run_inference_ola(
+                    model,  
+                    mix, 
+                    chunk_size = 441000, 
+                    hop_size = 220500
+                )
 
-        cur_sdr = metrics_meter.signal_distortion_ratio(predictions, targets)
+                loss = criterion(prediction, target)
+
+        cur_sdr = metrics_meter.signal_distortion_ratio(prediction, target)
         #calculate validation loss
         batch_loss = loss.item()
         loss_meter.update(batch_loss)
@@ -264,9 +331,9 @@ def validate_epoch(
 
 
     metrics = {
-        "avg_loss": loss_meter.avg, 
+        "val_avg_loss": loss_meter.avg, 
         "avg_sdr": metrics_meter.get_metrics()["avg_sdr"], 
-        "peak_mem": peak_mem, 
+        "val_peak_mem": peak_mem, 
     }
 
     return metrics

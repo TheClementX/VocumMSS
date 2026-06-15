@@ -161,6 +161,8 @@ class DynamicStemDataset(Dataset):
             min_duration = min([info['duration'] for info in map(load_info, sources)])
             self.min_durations[dir] = min_duration
 
+        self.max_seq_len = max([durs for dur in self.min_durations.values()])
+
 """
 StaticStemDataset
     @brief:

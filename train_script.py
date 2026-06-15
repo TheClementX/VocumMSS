@@ -1,0 +1,152 @@
+"""
+train_script.py
+
+the sript used for training a BSRoformer
+"""
+
+import torch
+from model import BSRoformer, MAELoss
+from data import DynamicStemDataset, StaticStemDataset
+from torch.utils.data import DataLoader
+import wandb
+
+#device and seeding setup
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+SEED = 0
+SAVE_PATH = 
+torch.manual_seed(SEED) 
+print(f"Device: {DEVICE}, Seed: {SEED}")
+
+config ={
+    #model parms
+    'num_heads': 8, 
+    'hidden_dim': 384, 
+    'num_layers': 6, 
+    'n_fft': 2048, 
+    'hop_length': 441, 
+    'win_length': 2048, 
+    'channels': 1, 
+    'window': 'hann_window', 
+    'dropout': 0.1, 
+    'fc_multiplier': 4, 
+
+    #hyperparams
+    'lr': 5e-4, 
+    'batch_size': 128, 
+    'sample_rate': 44100.0,
+
+    #dataset_params
+    'root': "", 
+    'target_file': 'vocals.wav', 
+    'interference_files': ['bass.wav', 'drums.wav', 'other.wav'], 
+    'duration': 8.0, 
+    'random_chunks': True, 
+    'random_tracks': True, 
+
+    #dataloader params
+    'num_workers': 12, 
+    'pin_memory': True,
+    'persistent_workers': True, 
+    'prefetch_factor': 4
+}
+
+#sum(band_dims) = n_fft/2 + 1
+config['band_dims'] = [
+]
+
+#data setup
+train_dataset = DynamicStemDataset(
+    config['root'], 
+    config['target_file'], 
+    config['interference_files'], 
+    config['duration'], 
+    config['random_chunks'], 
+    config['random_tracks'], 
+    config['sample_rate']
+)
+config['max_seq_len'] = train_dataset.max_seq_len
+
+val_dataset = StaticStemDataset(
+    config['root'], 
+    config['target_file'], 
+    config['interference_files']
+)
+
+train_loader = DataLoader(
+    dataset = train_dataset,
+    batch_size=config['batch_size'],
+    num_workers=config['num_workers'], 
+    persistent_workers=config['persistent_workers'], 
+    pin_memory=config['pin_memory'], 
+    prefetch_factor=config['prefetch_factor'], 
+    shuffle=True
+)
+
+val_loader = DataLoader(
+    dataset = val_dataset,
+    batch_size=1,
+    num_workers=config['num_workers'], 
+    persistent_workers=config['persistent_workers'], 
+    pin_memory=config['pin_memory'], 
+    prefetch_factor=config['prefetch_factor'], 
+    shuffle=False
+)
+
+model = BSRoformer(
+    config['band_dims'], 
+    config['num_heads'], 
+    config['hidden_dim'], 
+    config['max_seq_len'], 
+    config['num_layers'], 
+    config['n_fft'], 
+    config['hop_length'], 
+    config['win_length'], 
+    config['fc_multiplier'], 
+    config['channels'], 
+    config['window'], 
+    config['dropout']
+)
+
+optimizer = torch.optim.AdamW(model.parameters(), lr=config['lr'])
+criterion = MAELoss()
+scheduler = None
+scaler = torch.amp.GradScaler(DEVICE, enabled=True)
+
+#wandb setup
+wandb.login(key="")
+run_name = "BSRoformer-Test:1"
+#fill in 
+run = wandb.init(
+    entity=, 
+    project=,
+    config=config
+)
+
+#main training loop
+best_sdr, best_val_loss = None, None
+for i in range(config['epochs']): 
+    metrics_and_data = {}
+    
+    train_metrics = train_epoch(
+        model, train_loader, optimizer, scheduler, criterion, scaler, DEVICE
+    )
+    val_metrics = validate_epoch(
+        model, val_loader, criterion, scaler, DEVICE
+    )
+
+    metrics_and_data.update(train_metrics)
+    metrics_and_data.update(val_metrics)
+
+    #higher is better
+    if not best_sdr or metrics_and_data['avg_sdr'] > best_sdr: 
+        save_model_state(model, 'best_sdr_model.pth', SAVE_PATH) 
+
+    #lower is better
+    if not best_val_loss or metrics_and_data['val_avg_loss'] < best_val_loss: 
+        save_model_state(model, 'best_val_loss_model.pth', SAVE_PATH) 
+
+    #save checkpoint
+    save_train_state(model, optimizer, scheduler, metrics_and_data, epoch, SAVE_PATH)
+
+    #wandb logging
+    run.log(metrics_and_data)
