@@ -231,15 +231,6 @@ def verify_static_dataset(test_dataset: StaticStemDataset, break_length: int = 1
         print(f"target has shape {x.shape}, stems have shape {y.shape}")
         if i > break_length: break
 
-"""
-"""
-class Metrics(): 
-    def __init__(self): 
-        pass
-
-    def signal_to_distortion_ratio(self): 
-        pass
-
 
 def main(): 
     test_dynamic_dataset = DynamicStemDataset(

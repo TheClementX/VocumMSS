@@ -1,13 +1,9 @@
-1. Create dataloader and training pool paradigm
-	a. implement dynamic random chunks and random track in pytorch
-		i. Dynamic memory pool architecture with synchronicity is optional
-		but could drastically reduce training time
-	b. Static examples for validation
-2. implement roformer architecture
-	a. band split module
-	b. roformer module
-	c. mask estimation module
-	d. for the love of god make sure flash attention is utilized properly
+2. implement model
+	a. work on finishng band split module tomorrow
+	b. GOAL finish model and losses tomorrow and begin 
+	training loop
+	c. take time to verify efficacy of model and code
+	d. consider fused mask paradigm for DPO so as not to fine tune 3 models. 
 3. training loop 
 4. work on DPO pipeline
 5. work on deployment strategies for model 
