@@ -337,3 +337,49 @@ def validate_epoch(
     }
 
     return metrics
+
+"""
+get_bins 
+
+@brief: 
+    a function to construct the bins necessary for a BSRoformer. 
+    edit the cutoffs and bin numbers to create a different mapping. 
+    Theres probably a smarter way to make this function. 
+@params: 
+    sr: the sample_rate of the BSRoformer
+    n_fft: the n_fft for your spectrograms
+"""
+def get_bins(sr: float, n_fft: int) -> list[int]: 
+    bins = []
+    freq_per_bin = sr / n_fft
+    num_bins = n_fft // 2 + 1
+    stop_idx = None
+    cur_freq, cur_bin = 0, 0
+
+    while cur_bin < num_bins: 
+        cur_freq = cur_bin * freq_per_bin
+        print(f"Bin {cur_bin}: {cur_freq}hz")
+        if cur_freq < 1000: 
+            bins.append(2)
+            cur_bin += 2
+        elif 1000 <= cur_freq and cur_freq < 2000: 
+            bins.append(4)
+            cur_bin += 4
+        elif 2000 <= cur_freq and cur_freq < 4000: 
+            bins.append(12)
+            cur_bin += 12
+        elif 4000 <= cur_freq and cur_freq < 8000: 
+            bins.append(24)
+            cur_bin += 24
+        elif 8000 <= cur_freq and cur_freq < 16000: 
+            bins.append(48)
+            cur_bin += 48
+        elif cur_freq >= 16000: 
+            stop_idx = cur_bin
+            break
+
+    final_bins = (num_bins - stop_idx) // 2
+    bins.extend([final_bins, final_bins])
+    if sum(bins) == num_bins-1: bins[-1] += 1
+
+    return bins

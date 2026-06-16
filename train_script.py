@@ -9,14 +9,17 @@ from model import BSRoformer, MAELoss
 from data import DynamicStemDataset, StaticStemDataset
 from torch.utils.data import DataLoader
 import wandb
+from train import * 
 
 #device and seeding setup
+ABLATION_NAME = "BSRoformer-Test:1"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SEED = 0
 SAVE_PATH = 
 torch.manual_seed(SEED) 
 print(f"Device: {DEVICE}, Seed: {SEED}")
 
+#ablation config
 config ={
     #model parms
     'num_heads': 8, 
@@ -51,8 +54,7 @@ config ={
 }
 
 #sum(band_dims) = n_fft/2 + 1
-config['band_dims'] = [
-]
+config['band_dims'] = get_bins(config['sample_rate'], config['n_fft'])
 
 #data setup
 train_dataset = DynamicStemDataset(
@@ -108,17 +110,19 @@ model = BSRoformer(
 )
 
 optimizer = torch.optim.AdamW(model.parameters(), lr=config['lr'])
-criterion = MAELoss()
-scheduler = None
+criterion = MAELoss() #default parameters
+scheduler = torch.optim.lr_scheduler.LinearLR(
+    optimizer, start_factor=0.1, end_factor=1.0, total_iters=15
+)
 scaler = torch.amp.GradScaler(DEVICE, enabled=True)
 
 #wandb setup
 wandb.login(key="")
-run_name = "BSRoformer-Test:1"
 #fill in 
 run = wandb.init(
-    entity=, 
-    project=,
+    name=ABLATION_NAME, 
+    entity="glundgre-carnegie-mellon-university", 
+    project="VocumMSS",
     config=config
 )
 
@@ -128,7 +132,8 @@ for i in range(config['epochs']):
     metrics_and_data = {}
     
     train_metrics = train_epoch(
-        model, train_loader, optimizer, scheduler, criterion, scaler, DEVICE
+        model, train_loader, optimizer, scheduler, criterion, scaler, 
+        device=DEVICE, batch_scheduler=False
     )
     val_metrics = validate_epoch(
         model, val_loader, criterion, scaler, DEVICE
@@ -150,3 +155,5 @@ for i in range(config['epochs']):
 
     #wandb logging
     run.log(metrics_and_data)
+
+run.finish()
