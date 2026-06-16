@@ -15,31 +15,33 @@ from train import *
 ABLATION_NAME = "BSRoformer-Test:1"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SEED = 0
-SAVE_PATH = 
+SAVE_PATH = '/home/clem3nti/projects/vocum/'
 torch.manual_seed(SEED) 
 print(f"Device: {DEVICE}, Seed: {SEED}")
 
 #ablation config
 config ={
     #model parms
-    'num_heads': 8, 
+    'num_heads': 1, 
     'hidden_dim': 384, 
-    'num_layers': 6, 
+    'num_layers': 1, 
     'n_fft': 2048, 
     'hop_length': 441, 
     'win_length': 2048, 
-    'channels': 1, 
+    'channels': 2, 
     'window': 'hann_window', 
     'dropout': 0.1, 
     'fc_multiplier': 4, 
 
     #hyperparams
     'lr': 5e-4, 
-    'batch_size': 128, 
+    'batch_size': 2, 
     'sample_rate': 44100.0,
+    'epochs': 10, 
+    'warmup_epochs': 10, 
 
     #dataset_params
-    'root': "", 
+    'root': "/home/clem3nti/projects/vocum/musdb18hq", 
     'target_file': 'vocals.wav', 
     'interference_files': ['bass.wav', 'drums.wav', 'other.wav'], 
     'duration': 8.0, 
@@ -58,7 +60,7 @@ config['band_dims'] = get_bins(config['sample_rate'], config['n_fft'])
 
 #data setup
 train_dataset = DynamicStemDataset(
-    config['root'], 
+    os.path.join(config['root'], 'train'), 
     config['target_file'], 
     config['interference_files'], 
     config['duration'], 
@@ -69,7 +71,7 @@ train_dataset = DynamicStemDataset(
 config['max_seq_len'] = train_dataset.max_seq_len
 
 val_dataset = StaticStemDataset(
-    config['root'], 
+    os.path.join(config['root'], 'test'), 
     config['target_file'], 
     config['interference_files']
 )
@@ -107,17 +109,20 @@ model = BSRoformer(
     config['channels'], 
     config['window'], 
     config['dropout']
-)
+).to(DEVICE)
 
 optimizer = torch.optim.AdamW(model.parameters(), lr=config['lr'])
 criterion = MAELoss() #default parameters
 scheduler = torch.optim.lr_scheduler.LinearLR(
-    optimizer, start_factor=0.1, end_factor=1.0, total_iters=15
+    optimizer, start_factor=0.1, end_factor=1.0, total_iters=config['warmup_epochs']
 )
 scaler = torch.amp.GradScaler(DEVICE, enabled=True)
 
+"""
 #wandb setup
-wandb.login(key="")
+wandb.login(
+    key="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"
+)
 #fill in 
 run = wandb.init(
     name=ABLATION_NAME, 
@@ -125,18 +130,19 @@ run = wandb.init(
     project="VocumMSS",
     config=config
 )
+"""
 
 #main training loop
 best_sdr, best_val_loss = None, None
 for i in range(config['epochs']): 
     metrics_and_data = {}
     
-    train_metrics = train_epoch(
-        model, train_loader, optimizer, scheduler, criterion, scaler, 
-        device=DEVICE, batch_scheduler=False
-    )
+#     train_metrics = train_epoch(
+#         model, train_loader, optimizer, scheduler, criterion, scaler, 
+#         device=DEVICE, batch_scheduler=False
+#     )
     val_metrics = validate_epoch(
-        model, val_loader, criterion, scaler, DEVICE
+        model, val_loader, criterion, scaler, device=DEVICE
     )
 
     metrics_and_data.update(train_metrics)
@@ -154,6 +160,6 @@ for i in range(config['epochs']):
     save_train_state(model, optimizer, scheduler, metrics_and_data, epoch, SAVE_PATH)
 
     #wandb logging
-    run.log(metrics_and_data)
+#     run.log(metrics_and_data)
 
-run.finish()
+# run.finish()

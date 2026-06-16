@@ -9,7 +9,6 @@ and other trained models.
 import torch 
 import torch.nn as nn
 import torch.nn.functional as fn
-from torch.nn.modules.normalization.RMSNorm import RMSNorm
 
 """
 RotaryEmbedding
@@ -102,8 +101,8 @@ class RoFormerLayer(nn.Module):
 
         self.rope_layer = RotaryEmbedding(max_seq_len, self.head_dim)
         self.qkv_proj = nn.Linear(in_features=d_model, out_features=3*d_model)
-        self.rms_norm1 = RMSNorm(d_model)
-        self.rms_norm2 = RMSNorm(d_model)
+        self.rms_norm1 = nn.RMSNorm(d_model)
+        self.rms_norm2 = nn.RMSNorm(d_model)
 
         #fully connect layers
         self.fc1 = nn.Sequential(
@@ -149,7 +148,7 @@ class RoFormerLayer(nn.Module):
 
         attention = (
             fn.scaled_dot_product_attention(
-                rope_q, rope_k, proj_v, dropout=self.dropout if self.training else 0
+                rope_q, rope_k, proj_v, dropout_p=self.dropout if self.training else 0
             )
         )
 
@@ -209,7 +208,7 @@ class STFTModule(nn.Module):
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
         B, C, L = x.shape
-        x = x.contigous()
+        x = x.contiguous()
 
         x = x.view(-1, L) #flatten into batches
         complex_fft = torch.stft(
@@ -217,7 +216,7 @@ class STFTModule(nn.Module):
             self.n_fft, 
             hop_length=self.hop_length,
             win_length=self.win_length,
-            window=self.window_fn, 
+            window=self.window_fn.to(x.device), 
             center=True,
             return_complex=True
         )
@@ -262,16 +261,16 @@ class iSTFTModule(nn.Module):
         a batch of raw audio (B, channels, L)
     """
     def forward(self, x: torch.Tensor, length: int) -> torch.Tensor: 
-        B, chan, F, L_fft, _ = x.shape
-        x = x.contigous()
+        B, chan, F, L_fft = x.shape
+        x = x.contiguous()
 #         c_spectrogram = torch.view_as_complex(x)
-        c_spectrogram = c_spectrogram.view(-1, F, L_fft)
+        c_spectrogram = x.view(-1, F, L_fft)
         audio = torch.istft(
             c_spectrogram, 
             self.n_fft, 
             hop_length=self.hop_length,
             win_length=self.win_length,
-            window=self.window_fn, 
+            window=self.window_fn.to(x.device), 
             center=True,
             length=length
         )
@@ -460,13 +459,13 @@ class BSRoformer(nn.Module):
         )
 
         self.time_backbone = nn.ModuleList([
-            RoformerLayer(
+            RoFormerLayer(
                 num_heads, hidden_dim, max_seq_len, dropout=dropout
             ) for _ in range(self.num_layers)
         ])
 
         self.band_backbone = nn.ModuleList([
-            RoformerLayer(
+            RoFormerLayer(
                 num_heads, hidden_dim, max_seq_len, dropout=dropout
             ) for _ in range(self.num_layers)
         ])
@@ -492,7 +491,7 @@ class BSRoformer(nn.Module):
 
             #Roformer over bands
             t_latents = t_latents.view(B, bands, L_fft, hidden_dim)
-            t_latents = t_latents.transpose(1, 2).contigous()
+            t_latents = t_latents.transpose(1, 2).contiguous()
             t_latents = t_latents.view(-1, bands, hidden_dim)
             b_latents = b_layer(t_latents)
             
@@ -540,7 +539,7 @@ class MAELoss(nn.Module):
                 n_fft, 
                 hop_length, 
                 n_fft, 
-                channels=channels
+                channels=channels, 
                 window=window
             ) for n_fft in resolutions
         ])
@@ -566,27 +565,28 @@ class MAELoss(nn.Module):
 
         #(B*chan)
         wav_dif = l2_tar_aud - l2_pred_aud
-        l2_wavform = torch.linalg.vector_norm(wav_dif, ord=2, dim=1)
+        l2_wavform = torch.linalg.vector_norm(wav_dif, ord=1, dim=1)
 
-        tar_spectrograms = []
-        pred_spectrograms = []
+        spec_loss = []
         for transform in self.transforms: 
-            tar_spectrograms.append(torch.view_as_complex(transform(target_audio)))
-            pred_spectrograms.append(torch.view_as_complex(transform(predicted_audio)))
+            #(B, channels, F, L)
+            tar = torch.view_as_complex(transform(target_audio))
+            pred = torch.view_as_complex(transform(predicted_audio))
 
-        #(S, B, channels, F, L)
-        stacked_tar = torch.stack(tar_spectrograms, dim=0)
-        stacked_pred = torch.stack(pred_spectrograms, dim=0)
+            #(B, channels, F, L)
+            spec_dif = tar - pred
+            l2_spec = torch.linalg.vector_norm(spec_dif, ord=1, dim=(2, 3))
+            spec_loss.append(l2_spec)
         
-        speck_dif = stacked_tar - stacked_pred
-        l2_spectrogram = torch.linalg.vector_norm(speck_dif, ord=2, dim=(3, 4))
-        l2_spectrogram = l2_spectrogam.sum(dim=0).view(-1) #(B*channels)
+        #(S, B, channels)
+        spec_loss = torch.stack(spec_loss, dim=0)
+        l2_spectrogram = spec_loss.sum(dim=0).view(-1)
 
         loss = l2_wavform + l2_spectrogram
         return loss.mean()
 
 
-def ContinousDPOLoss(nn.Module): 
+class ContinousDPOLoss(nn.Module): 
     def __init__(self): 
         super().__init__()
         pass

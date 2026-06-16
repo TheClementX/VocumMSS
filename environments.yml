@@ -6,6 +6,7 @@ dependencies:
   - python=3.12
   - ffmpeg
   - tqdm
+  - wandb
   - pip
   - pip:
       - --extra-index-url https://download.pytorch.org/whl/cu130

@@ -48,9 +48,9 @@ Metrics
     signal distortion ratio (SDR). 
 """
 class Metrics(): 
-    def __init__(self) -> None: 
+    def __init__(self, device: str = "cuda") -> None: 
         self.metrics = dict()
-        self.sdr_calc = SignalDistortionRatio()
+        self.sdr_calc = SignalDistortionRatio().to(device)
 
     def signal_distortion_ratio(
         self, 
@@ -208,13 +208,15 @@ def train_epoch(
     return metrics
 
 """
-run_inference
+run_inference_ola
 
 @brief: 
     overlap and average function to demix an entire 
     mixed song. use pytorches fold and unfold functionality
     to perform this operation. This operation is not batched
     and only happens on 1 example at a time. 
+@params: 
+    mix: (B, chan, L)
 """
 def run_inference_ola(
     model: nn.Module, 
@@ -224,15 +226,17 @@ def run_inference_ola(
     batch_size: int = 8
 ) -> torch.Tensor: 
 
-    channels, seq_len = mix.shape
+    B, channels, seq_len = mix.shape
     pad_len = chunk_size - (seq_len % hop_size)
     if pad_len > 0: 
         mix = f.pad(mix, (0, pad_len))
 
-    #(channels, num_chunks, chunk_size)
+    #(B, channels, num_chunks, chunk_size)
     chunks = mix.unfold(dimension=-1, size=chunk_size, step=hop_size)
-    chunks = chunks.permute(1, 0, 2)
-    mini_batches = torch.split(chunks,batch_size, dim=0)
+    #(num_chunks, B, channels, chunk_size)
+    chunks = chunks.permute(2, 0, 1, 3)
+    #num_mini_B x (mini_B, B, channels, chunk_size)
+    mini_batches = torch.split(chunks, batch_size, dim=0)
 
     #window must be broadcastable
     window = torch.hann_window(chunk_size, device=mix.device).view(1, 1, -1)
@@ -241,6 +245,7 @@ def run_inference_ola(
 
     chunk_idx = 0
     for batch in mini_batches: 
+        batch = batch.squeeze(1) #squeeze out batch dim = 1
         processed = model(batch)
         windowed = processed * window
 
@@ -266,7 +271,7 @@ def run_inference_ola(
 validate_epoch
 
 @breif: 
-    Validates one epoch using SDR
+    Validates one epoch using SDR. 
 @returns 
     A dictionary containingn the average validation loss (val_avg_loss), 
     the average SDR (avg_sdr), and the peak memory usage (val_peak_mem)
@@ -296,7 +301,7 @@ def validate_epoch(
     peak_mem = 0
     for example in progress: 
         target, mix = example
-        target, mix = targets.to(device), mix.to(device)
+        target, mix = target.to(device), mix.to(device)
 
         #mixed precision calculate loss
         with torch.amp.autocast(device_type=device):
@@ -304,8 +309,9 @@ def validate_epoch(
                 prediction = run_inference_ola(
                     model,  
                     mix, 
-                    chunk_size = 441000, 
-                    hop_size = 220500
+                    chunk_size = 6*44100, 
+                    hop_size = 3*44100, 
+                    batch_size = 4
                 )
 
                 loss = criterion(prediction, target)
@@ -349,7 +355,7 @@ get_bins
     sr: the sample_rate of the BSRoformer
     n_fft: the n_fft for your spectrograms
 """
-def get_bins(sr: float, n_fft: int) -> list[int]: 
+def get_bins(sr: float, n_fft: int, verbose: bool = False) -> list[int]: 
     bins = []
     freq_per_bin = sr / n_fft
     num_bins = n_fft // 2 + 1
@@ -358,7 +364,8 @@ def get_bins(sr: float, n_fft: int) -> list[int]:
 
     while cur_bin < num_bins: 
         cur_freq = cur_bin * freq_per_bin
-        print(f"Bin {cur_bin}: {cur_freq}hz")
+        if verbose: 
+            print(f"Bin {cur_bin}: {cur_freq}hz")
         if cur_freq < 1000: 
             bins.append(2)
             cur_bin += 2

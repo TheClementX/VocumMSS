@@ -155,13 +155,14 @@ class DynamicStemDataset(Dataset):
         self.track_paths = os.listdir(self.root)
         self.min_durations = dict()
 
-        for dir in tqdm(self.track_paths, leave=False): 
+        progress = tqdm(self.track_paths, desc="DynamicDataSet Loading", leave=False)
+        for dir in progress: 
             song_path = os.path.join(self.root, dir)
             sources = [os.path.join(song_path, source) for source in os.listdir(song_path)]
             min_duration = min([info['duration'] for info in map(load_info, sources)])
             self.min_durations[dir] = min_duration
 
-        self.max_seq_len = max([durs for dur in self.min_durations.values()])
+        self.max_seq_len = max([dur for dur in self.min_durations.values()])
 
 """
 StaticStemDataset
