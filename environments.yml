@@ -5,12 +5,13 @@ channels:
 dependencies:
   - python=3.12
   - ffmpeg
+  - libstdcxx-ng
   - tqdm
   - wandb
   - pip
   - pip:
-      - --extra-index-url https://download.pytorch.org/whl/cu130
-      - torch==2.12.0
+      - --extra-index-url https://download.pytorch.org/whl/cu126
+      - torch
       - torchvision
       - torchaudio
       - torchcodec

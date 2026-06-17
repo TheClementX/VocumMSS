@@ -15,7 +15,7 @@ from train import *
 ABLATION_NAME = "BSRoformer-Test:1"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SEED = 0
-SAVE_PATH = '/home/clem3nti/projects/vocum/'
+SAVE_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/checkpoints"
 torch.manual_seed(SEED) 
 print(f"Device: {DEVICE}, Seed: {SEED}")
 
@@ -41,7 +41,7 @@ config ={
     'warmup_epochs': 10, 
 
     #dataset_params
-    'root': "/home/clem3nti/projects/vocum/musdb18hq", 
+    'root': "/ocean/projects/cis260059p/lundgren/Vocum/musdb18-hq", 
     'target_file': 'vocals.wav', 
     'interference_files': ['bass.wav', 'drums.wav', 'other.wav'], 
     'duration': 8.0, 
@@ -69,12 +69,14 @@ train_dataset = DynamicStemDataset(
     config['sample_rate']
 )
 config['max_seq_len'] = train_dataset.max_seq_len
+print(f"train_dataset: num examples = {len(train_dataset)}")
 
 val_dataset = StaticStemDataset(
     os.path.join(config['root'], 'test'), 
     config['target_file'], 
     config['interference_files']
 )
+print(f"val_dataset: num examples = {len(val_dataset)}")
 
 train_loader = DataLoader(
     dataset = train_dataset,
@@ -137,10 +139,11 @@ best_sdr, best_val_loss = None, None
 for i in range(config['epochs']): 
     metrics_and_data = {}
     
-#     train_metrics = train_epoch(
-#         model, train_loader, optimizer, scheduler, criterion, scaler, 
-#         device=DEVICE, batch_scheduler=False
-#     )
+    train_metrics = train_epoch(
+        model, train_loader, optimizer, scheduler, criterion, scaler, 
+        grad_acum=False, acum_steps=8,
+        device=DEVICE, batch_scheduler=False
+    )
     val_metrics = validate_epoch(
         model, val_loader, criterion, scaler, device=DEVICE
     )
@@ -157,7 +160,9 @@ for i in range(config['epochs']):
         save_model_state(model, 'best_val_loss_model.pth', SAVE_PATH) 
 
     #save checkpoint
-    save_train_state(model, optimizer, scheduler, metrics_and_data, epoch, SAVE_PATH)
+    save_train_state(
+        model, optimizer, scheduler, metrics_and_data, config['epochs'], SAVE_PATH
+    )
 
     #wandb logging
 #     run.log(metrics_and_data)

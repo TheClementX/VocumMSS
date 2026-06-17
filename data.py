@@ -70,7 +70,8 @@ class DynamicStemDataset(Dataset):
         duration: Optional[float] = 8.0, 
         random_chunks: bool = False, 
         random_tracks: bool = False, 
-        sample_rate: float = 44100.0
+        sample_rate: float = 44100.0, 
+        epoch_scale: int = 100
     ) -> None: 
 
         #save arguments 
@@ -81,13 +82,14 @@ class DynamicStemDataset(Dataset):
         self.random_chunks = random_chunks
         self.random_tracks = random_tracks
         self.sample_rate = sample_rate
+        self.epoch_scale = epoch_scale
 
         #get tracks
         self.get_tracks()
 
 
     def __len__(self) -> int: 
-        return len(self.track_paths)
+        return len(self.track_paths) * self.epoch_scale
 
     """
     __getitem__: 
@@ -105,6 +107,7 @@ class DynamicStemDataset(Dataset):
     """
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]: 
         #create mix of files
+        idx = idx % len(self.track_paths)
 
         #get target stem only use random_tracks for interference clips
         target_path = self.track_paths[idx]

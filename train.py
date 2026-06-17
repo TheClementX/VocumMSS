@@ -143,14 +143,18 @@ def train_epoch(
     scheduler: LRScheduler, 
     criterion: nn.Module, 
     scaler: GradScaler, 
+    grad_acum: bool = False, 
+    acum_steps: int = 8, 
     device: str = "cuda", 
     batch_scheduler: bool = True
 ) -> dict:
     model.train()
+    optimizer.zero_grad()
     loss_meter = AverageMeter()
+    batch_loss = 0
 
     progress = tqdm(
-        dataloader, 
+        enumerate(dataloader), 
         desc="Training Loop", 
         dynamic_ncols=True, 
         leave=False, 
@@ -158,8 +162,7 @@ def train_epoch(
 
     current_mem = 0
     peak_mem = 0
-    for example in progress: 
-        optimizer.zero_grad()
+    for i, example in progress: 
         targets, mix = example
         targets, mix = targets.to(device), mix.to(device)
 
@@ -167,20 +170,34 @@ def train_epoch(
         with torch.amp.autocast(device_type=device):
             predictions = model(mix)
             loss = criterion(predictions, targets)
+            if grad_acum: 
+                loss /= acum_steps
 
-        batch_loss = loss.item()
-        loss_meter.update(batch_loss)
+        #set batch loss based on gradient accumulation
+        if grad_acum: batch_loss += loss.item()
+        else: batch_loss = loss.item()
 
         #backward pass
         scaler.scale(loss).backward()
 
-        #gradient clipping
-        scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-
         #gradient descent step 
-        scaler.step(optimizer)
-        scaler.update()
+        if (
+            grad_acum and (i+1) % acum_steps == 0 or 
+            grad_acum and (i+1) == len(dataloader) or
+            not grad_acum
+        ): 
+            loss_meter.update(batch_loss)
+            #gradient clipping
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 4.0)
+
+            #update step
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad()
+
+            if batch_scheduler: scheduler.step()
+            batch_loss = 0
 
         #track memory usage
         if device == "cuda":
@@ -188,14 +205,13 @@ def train_epoch(
             peak_mem = torch.cuda.max_memory_allocated() / (1024 ** 3)
 
         progress.set_postfix(
-            loss=f"{batch_loss:.4f}", 
+            loss=f"{loss_meter.val:.4f}", 
             avg_loss=f"{loss_meter.avg:.4f}", 
             lr=f"{optimizer.param_groups[0]['lr']:.6f}", 
             cur_mem=f"{current_mem}GB", 
             max_mem=f"{peak_mem}GB"
         )
 
-        if batch_scheduler: scheduler.step()
 
     if not batch_scheduler: scheduler.step()
 
@@ -275,9 +291,6 @@ validate_epoch
 @returns 
     A dictionary containingn the average validation loss (val_avg_loss), 
     the average SDR (avg_sdr), and the peak memory usage (val_peak_mem)
-
-NOTE: need an inference function that applies the BSRoformer model 
-across a whole track. 
 """
 def validate_epoch(
     model: nn.Module, 
