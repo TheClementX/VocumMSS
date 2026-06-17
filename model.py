@@ -9,6 +9,7 @@ and other trained models.
 import torch 
 import torch.nn as nn
 import torch.nn.functional as fn
+from torch.utils.checkpoint import checkpoint
 
 """
 RotaryEmbedding
@@ -446,10 +447,12 @@ class BSRoformer(nn.Module):
         fc_multiplier: int = 4, 
         channels: int = 1,
         window: str = "hann_window", 
+        checkpointing: bool = False, 
         dropout: float = 0.1
     ) -> None: 
         super().__init__()
         self.num_layers = num_layers
+        self.checkpointing = checkpointing
 
         self.stft_layer = STFTModule(n_fft, hop_length, win_length, channels, window)
         self.istft_layer = iSTFTModule(n_fft, hop_length, win_length, channels, window)
@@ -487,13 +490,19 @@ class BSRoformer(nn.Module):
         for t_layer, b_layer in zip(self.time_backbone, self.band_backbone):
             #Roformer over time
             latents = latents.view(B*bands, L_fft, hidden_dim)
-            t_latents = t_layer(latents)
+            if self.training and self.checkpointing: 
+                t_latents = checkpoint(t_layer, latents, use_reentrant=False)
+            else: 
+                t_latents = t_layer(latents)
 
             #Roformer over bands
             t_latents = t_latents.view(B, bands, L_fft, hidden_dim)
             t_latents = t_latents.transpose(1, 2).contiguous()
             t_latents = t_latents.view(-1, bands, hidden_dim)
-            b_latents = b_layer(t_latents)
+            if self.training and self.checkpointing: 
+                b_latents = checkpoint(b_layer, t_latents, use_reentrant=False)
+            else:
+                b_latents = b_layer(t_latents)
             
             #final latents reshape -> (B, bands, L_fft, hidden_dim)
             b_latents = b_latents.view(B, L_fft, bands, hidden_dim)
@@ -502,8 +511,8 @@ class BSRoformer(nn.Module):
         #(B, channels, F, L_fft, 2)
         mask = self.mask_estimator(latents)
         #(B, channels, F, L_fft)
-        mask = torch.view_as_complex(mask)
-        spectrogram = torch.view_as_complex(spectrograms)
+        mask = torch.view_as_complex(mask.to(torch.float32))
+        spectrogram = torch.view_as_complex(spectrograms.to(torch.float32))
 
         predicted_spectrogram = mask * spectrogram
         predicted_audio = self.istft_layer(predicted_spectrogram, l)
@@ -521,7 +530,7 @@ MAELoss
     and fixed sizes. It could be worth while to explore an alternative
     loss function without this characteristic. 
 
-    L2 norm has been selected as the norm to be used. 
+    L1 norm has been selected as the norm to be used. 
 NOTE: the window length and n_fft are the same in this context. 
 """
 class MAELoss(nn.Module): 
@@ -565,17 +574,17 @@ class MAELoss(nn.Module):
 
         #(B*chan)
         wav_dif = l2_tar_aud - l2_pred_aud
-        l2_wavform = torch.linalg.vector_norm(wav_dif, ord=1, dim=1)
+        l2_wavform = torch.abs(wav_dif).mean(dim=1)
 
         spec_loss = []
         for transform in self.transforms: 
             #(B, channels, F, L)
-            tar = torch.view_as_complex(transform(target_audio))
-            pred = torch.view_as_complex(transform(predicted_audio))
+            tar = torch.view_as_complex(transform(target_audio).to(torch.float32))
+            pred = torch.view_as_complex(transform(predicted_audio).to(torch.float32))
 
             #(B, channels, F, L)
             spec_dif = tar - pred
-            l2_spec = torch.linalg.vector_norm(spec_dif, ord=1, dim=(2, 3))
+            l2_spec = torch.abs(spec_dif).mean(dim=(2,3))
             spec_loss.append(l2_spec)
         
         #(S, B, channels)

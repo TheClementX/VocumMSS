@@ -2,6 +2,10 @@
 train_script.py
 
 the sript used for training a BSRoformer
+
+Note: 
+    run before starting: 
+    export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
 """
 
 import torch
@@ -10,9 +14,10 @@ from data import DynamicStemDataset, StaticStemDataset
 from torch.utils.data import DataLoader
 import wandb
 from train import * 
+from torchinfo import summary
 
 #device and seeding setup
-ABLATION_NAME = "BSRoformer-Test:1"
+ABLATION_NAME = "BSRoformer-Test:2"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SEED = 0
 SAVE_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/checkpoints"
@@ -22,9 +27,9 @@ print(f"Device: {DEVICE}, Seed: {SEED}")
 #ablation config
 config ={
     #model parms
-    'num_heads': 1, 
+    'num_heads': 8, 
     'hidden_dim': 384, 
-    'num_layers': 1, 
+    'num_layers': 6, 
     'n_fft': 2048, 
     'hop_length': 441, 
     'win_length': 2048, 
@@ -32,13 +37,16 @@ config ={
     'window': 'hann_window', 
     'dropout': 0.1, 
     'fc_multiplier': 4, 
+    'checkpointing': True, 
 
     #hyperparams
     'lr': 5e-4, 
-    'batch_size': 2, 
+    'batch_size': 12, 
     'sample_rate': 44100.0,
     'epochs': 10, 
     'warmup_epochs': 10, 
+    'grad_acum': False, 
+    'grad_acum_steps': 8, 
 
     #dataset_params
     'root': "/ocean/projects/cis260059p/lundgren/Vocum/musdb18-hq", 
@@ -110,6 +118,7 @@ model = BSRoformer(
     config['fc_multiplier'], 
     config['channels'], 
     config['window'], 
+    config['checkpointing'], 
     config['dropout']
 ).to(DEVICE)
 
@@ -134,6 +143,11 @@ run = wandb.init(
 )
 """
 
+#print model info
+print("============== BEGINNING TRAININGE =================")
+seq_len = int(config['duration'] * config['sample_rate'])
+summary(model, input_size=(config['batch_size'], config['channels'], seq_len))
+
 #main training loop
 best_sdr, best_val_loss = None, None
 for i in range(config['epochs']): 
@@ -141,7 +155,7 @@ for i in range(config['epochs']):
     
     train_metrics = train_epoch(
         model, train_loader, optimizer, scheduler, criterion, scaler, 
-        grad_acum=False, acum_steps=8,
+        grad_acum=config['grad_acum'], acum_steps=config['grad_acum_steps'], 
         device=DEVICE, batch_scheduler=False
     )
     val_metrics = validate_epoch(
@@ -163,6 +177,8 @@ for i in range(config['epochs']):
     save_train_state(
         model, optimizer, scheduler, metrics_and_data, config['epochs'], SAVE_PATH
     )
+
+    print(metrics_and_data)
 
     #wandb logging
 #     run.log(metrics_and_data)

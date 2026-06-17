@@ -16,3 +16,4 @@ dependencies:
       - torchaudio
       - torchcodec
       - torchmetrics
+      - torchinfo

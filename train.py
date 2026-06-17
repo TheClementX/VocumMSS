@@ -158,6 +158,7 @@ def train_epoch(
         desc="Training Loop", 
         dynamic_ncols=True, 
         leave=False, 
+        total=len(dataloader)
     )
 
     current_mem = 0
@@ -167,7 +168,7 @@ def train_epoch(
         targets, mix = targets.to(device), mix.to(device)
 
         #mixed precision calculate loss
-        with torch.amp.autocast(device_type=device):
+        with torch.amp.autocast(device_type=device, dtype=torch.bfloat16):
             predictions = model(mix)
             loss = criterion(predictions, targets)
             if grad_acum: 
@@ -205,11 +206,11 @@ def train_epoch(
             peak_mem = torch.cuda.max_memory_allocated() / (1024 ** 3)
 
         progress.set_postfix(
-            loss=f"{loss_meter.val:.4f}", 
-            avg_loss=f"{loss_meter.avg:.4f}", 
+            loss=f"{loss_meter.val:.2f}", 
+            avg_loss=f"{loss_meter.avg:.2f}", 
             lr=f"{optimizer.param_groups[0]['lr']:.6f}", 
-            cur_mem=f"{current_mem}GB", 
-            max_mem=f"{peak_mem}GB"
+            cur_mem=f"{current_mem:.2f}GB", 
+            max_mem=f"{peak_mem:.2f}GB"
         )
 
 
