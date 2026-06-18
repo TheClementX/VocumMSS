@@ -20,7 +20,10 @@ from torchinfo import summary
 ABLATION_NAME = "BSRoformer-Test:2"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SEED = 0
+RESUME = True
 SAVE_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/checkpoints"
+LOAD_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/checkpoints/train_state.pth"
+
 torch.manual_seed(SEED) 
 print(f"Device: {DEVICE}, Seed: {SEED}")
 
@@ -41,12 +44,12 @@ config ={
 
     #hyperparams
     'lr': 5e-4, 
-    'batch_size': 12, 
+    'batch_size': 16, 
     'sample_rate': 44100.0,
-    'epochs': 10, 
+    'epochs': 300, 
     'warmup_epochs': 10, 
-    'grad_acum': False, 
-    'grad_acum_steps': 8, 
+    'grad_acum': True, 
+    'grad_acum_steps': 4, 
 
     #dataset_params
     'root': "/ocean/projects/cis260059p/lundgren/Vocum/musdb18-hq", 
@@ -57,10 +60,10 @@ config ={
     'random_tracks': True, 
 
     #dataloader params
-    'num_workers': 12, 
+    'num_workers': 8, 
     'pin_memory': True,
     'persistent_workers': True, 
-    'prefetch_factor': 4
+    'prefetch_factor': 2
 }
 
 #sum(band_dims) = n_fft/2 + 1
@@ -124,12 +127,25 @@ model = BSRoformer(
 
 optimizer = torch.optim.AdamW(model.parameters(), lr=config['lr'])
 criterion = MAELoss() #default parameters
-scheduler = torch.optim.lr_scheduler.LinearLR(
+
+#lr scheduler
+#warmup
+warmup_sched = torch.optim.lr_scheduler.LinearLR(
     optimizer, start_factor=0.1, end_factor=1.0, total_iters=config['warmup_epochs']
 )
+#decay 
+decay_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+    optimizer, T_max=config['epochs'] - config['warmup_epochs']
+)
+#compount scheduler
+scheduler = torch.optim.lr_scheduler.SequentialLR(
+    optimizer, 
+    schedulers=[warmup_sched, decay_sched], 
+    milestones=[config['warmup_epochs']]
+)
+
 scaler = torch.amp.GradScaler(DEVICE, enabled=True)
 
-"""
 #wandb setup
 wandb.login(
     key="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"
@@ -141,7 +157,6 @@ run = wandb.init(
     project="VocumMSS",
     config=config
 )
-"""
 
 #print model info
 print("============== BEGINNING TRAININGE =================")
@@ -149,8 +164,13 @@ seq_len = int(config['duration'] * config['sample_rate'])
 summary(model, input_size=(config['batch_size'], config['channels'], seq_len))
 
 #main training loop
+if RESUME: 
+    epoch, _ = load_train_state(model, optimizer, scheduler, LOAD_PATH)
+else: 
+    epoch = 0
+
 best_sdr, best_val_loss = None, None
-for i in range(config['epochs']): 
+for i in range(epoch, config['epochs']): 
     metrics_and_data = {}
     
     train_metrics = train_epoch(
@@ -168,19 +188,21 @@ for i in range(config['epochs']):
     #higher is better
     if not best_sdr or metrics_and_data['avg_sdr'] > best_sdr: 
         save_model_state(model, 'best_sdr_model.pth', SAVE_PATH) 
+        best_sdr = metrics_and_data['avg_sdr']
 
     #lower is better
     if not best_val_loss or metrics_and_data['val_avg_loss'] < best_val_loss: 
         save_model_state(model, 'best_val_loss_model.pth', SAVE_PATH) 
+        best_val_loss = metrics_and_data['val_avg_loss']
 
     #save checkpoint
     save_train_state(
-        model, optimizer, scheduler, metrics_and_data, config['epochs'], SAVE_PATH
+        model, optimizer, scheduler, metrics_and_data, i, SAVE_PATH
     )
 
     print(metrics_and_data)
 
     #wandb logging
-#     run.log(metrics_and_data)
+    run.log(metrics_and_data)
 
-# run.finish()
+run.finish()

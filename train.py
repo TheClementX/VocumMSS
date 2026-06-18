@@ -104,7 +104,7 @@ def load_train_state(
     model: nn.Module, 
     optimizer: Optimizer, 
     scheduler: LRScheduler, 
-    path: str
+    path: str, 
 ) -> tuple: 
     state = torch.load(path)
     model.load_state_dict(state["model_state_dict"])
