@@ -81,7 +81,8 @@ def save_train_state(
     scheduler: LRScheduler, 
     metric: dict, 
     epoch: int, 
-    path: str
+    path: str, 
+    name: str = "train_state.pth"
 ) -> None: 
     torch.save({
         "model_state_dict" : model.state_dict(), 
@@ -89,7 +90,7 @@ def save_train_state(
         "scheduler_state_dict" : scheduler.state_dict(), 
         "metric" : metric, 
         "epoch" : epoch, 
-    }, os.path.join(path, 'train_state.pth'))
+    }, os.path.join(path, name))
 
 """
 load_train_state
@@ -163,6 +164,7 @@ def train_epoch(
 
     current_mem = 0
     peak_mem = 0
+    total_norm=None
     for i, example in progress: 
         targets, mix = example
         targets, mix = targets.to(device), mix.to(device)
@@ -190,7 +192,7 @@ def train_epoch(
             loss_meter.update(batch_loss)
             #gradient clipping
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 4.0)
+            total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
 
             #update step
             scaler.step(optimizer)
@@ -210,7 +212,8 @@ def train_epoch(
             avg_loss=f"{loss_meter.avg:.2f}", 
             lr=f"{optimizer.param_groups[0]['lr']:.6f}", 
             cur_mem=f"{current_mem:.2f}GB", 
-            max_mem=f"{peak_mem:.2f}GB"
+            max_mem=f"{peak_mem:.2f}GB", 
+            total_norm=f"{total_norm}"
         )
 
 
@@ -220,6 +223,7 @@ def train_epoch(
         "train_avg_loss": loss_meter.avg, 
         "train_peak_mem": peak_mem, 
         "lr": optimizer.param_groups[0]['lr'], 
+        "total_norm": total_norm
     }
 
     return metrics

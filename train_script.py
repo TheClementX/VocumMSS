@@ -44,12 +44,12 @@ config ={
 
     #hyperparams
     'lr': 5e-4, 
-    'batch_size': 16, 
+    'batch_size': 32, 
     'sample_rate': 44100.0,
     'epochs': 300, 
     'warmup_epochs': 10, 
     'grad_acum': True, 
-    'grad_acum_steps': 4, 
+    'grad_acum_steps': 2, 
 
     #dataset_params
     'root': "/ocean/projects/cis260059p/lundgren/Vocum/musdb18-hq", 
@@ -60,10 +60,10 @@ config ={
     'random_tracks': True, 
 
     #dataloader params
-    'num_workers': 8, 
+    'num_workers': 12, 
     'pin_memory': True,
-    'persistent_workers': True, 
-    'prefetch_factor': 2
+    'persistent_workers': False, 
+    'prefetch_factor': 4
 }
 
 #sum(band_dims) = n_fft/2 + 1
@@ -157,6 +157,7 @@ run = wandb.init(
     project="VocumMSS",
     config=config
 )
+wandb.watch(model, log="gradients", log_freq=20)
 
 #print model info
 print("============== BEGINNING TRAININGE =================")
@@ -188,11 +189,21 @@ for i in range(epoch, config['epochs']):
     #higher is better
     if not best_sdr or metrics_and_data['avg_sdr'] > best_sdr: 
         save_model_state(model, 'best_sdr_model.pth', SAVE_PATH) 
+        save_train_state(
+            model, optimizer, scheduler, metrics_and_data, i, 
+            path=SAVE_PATH, 
+            name='best_sdr_train_state.pth'
+        )
         best_sdr = metrics_and_data['avg_sdr']
 
     #lower is better
     if not best_val_loss or metrics_and_data['val_avg_loss'] < best_val_loss: 
         save_model_state(model, 'best_val_loss_model.pth', SAVE_PATH) 
+        save_train_state(
+            model, optimizer, scheduler, metrics_and_data, i, 
+            path=SAVE_PATH, 
+            name='best_val_loss_train_state.pth'
+        )
         best_val_loss = metrics_and_data['val_avg_loss']
 
     #save checkpoint
