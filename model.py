@@ -595,10 +595,60 @@ class MAELoss(nn.Module):
         return loss.mean()
 
 
-class ContinousDPOLoss(nn.Module): 
-    def __init__(self): 
-        super().__init__()
-        pass
+"""
+ContinousDPOLoss
 
-    def forward(): 
-        pass
+This module calculates the direct preference optimization (DPO) loss
+between accepted and rejected spectrogams and reference / frozen and trained
+models / policies. 
+
+NOTE: 
+    There is currently no bounding of the input. Investigate input Tanh bounding
+    for loss stability. 
+"""
+class ContinousDPOLoss(nn.Module): 
+    def __init__(self, alpha: float = 1.0): 
+        super().__init__()
+        self.alpha = alpha
+
+    """
+    @params: 
+        pred_ref (B, L, F): the predicted mask from the frozen reference model
+        pred_train (B, L, F): the predicted mask from the training model
+        y_a (B, L, F): the accepted / prefered example
+        y_r (B, L, F): the rejected / dispreffered example
+    """
+    def forward(
+        self, 
+        pred_ref: torch.Tensor, 
+        pred_train: torch.Tensor, 
+        y_a: torch.Tensor, 
+        y_r: torch.Tensor
+    ) -> torch.Tensor: 
+        """
+        calculate inside MSE terms
+        each value becomes of shape (B,) as an average is taken over the
+        inside two dimensions which are the length and frequency dimensions respectively. 
+        """
+        with torch.no_grad(): 
+            se_accepted_ref = (y_a - pred_ref) ** 2
+            mse_accepted_ref = se_accepted_ref.mean(dim=(1, 2))
+
+            se_rejected_ref = (y_r - pred_ref) ** 2
+            mse_rejected_ref = se_rejected_ref.mean(dim=(1,2))
+
+        se_accepted_train = (y_a - pred_train) ** 2
+        mse_accepted_train = se_accepted_train.mean(dim=(1,2))
+
+        se_rejected_train = (y_r - pred_train) ** 2
+        mse_rejected_train = se_rejected_train.mean(dim=(1,2))
+
+        inside_term = (
+            mse_accepted_ref - mse_accepted_train - mse_rejected_ref + mse_rejected_train
+        )
+        loss_per_batch = -1 * fn.logsigmoid(self.alpha * inside_term)
+
+        batch_loss = loss_per_batch.mean(dim=0)
+
+        return batch_loss
+
