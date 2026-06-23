@@ -613,17 +613,17 @@ class ContinousDPOLoss(nn.Module):
 
     """
     @params: 
-        pred_ref (B, L, F): the predicted mask from the frozen reference model
-        pred_train (B, L, F): the predicted mask from the training model
-        y_a (B, L, F): the accepted / prefered example
-        y_r (B, L, F): the rejected / dispreffered example
+        pred_ref (B, L, F): the predicted spectrogram from the frozen reference model
+        pred_train (B, L, F): the predicted spectrogram from the training model
+        y_a (B, L, F): the accepted / prefered spectrogram example
+        y_r (B, L, F): the rejected / dispreffered spectrogram example
     """
     def forward(
         self, 
         pred_ref: torch.Tensor, 
         pred_train: torch.Tensor, 
         y_a: torch.Tensor, 
-        y_r: torch.Tensor
+        ay_r: torch.Tensor
     ) -> torch.Tensor: 
         """
         calculate inside MSE terms

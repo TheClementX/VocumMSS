@@ -143,8 +143,9 @@ class DynamicStemDataset(Dataset):
         mix_audio = mix_audio.sum(dim=0)
 
         #normalize audio
+        eps = 1e-8
         audio_peak = torch.max(torch.abs(mix_audio))
-        scale = 1 / audio_peak
+        scale = 1 / (audio_peak + eps)
         mix_audio = mix_audio * scale
         target_audio = target_audio * scale
 

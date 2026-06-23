@@ -20,7 +20,7 @@ from torchinfo import summary
 ABLATION_NAME = "BSRoformer-Test:2"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 SEED = 0
-RESUME = True
+RESUME = False
 SAVE_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/checkpoints"
 LOAD_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/checkpoints/train_state.pth"
 
@@ -172,6 +172,7 @@ else:
 
 best_sdr, best_val_loss = None, None
 for i in range(epoch, config['epochs']): 
+    print(f"============== EPOCH : {i} =================")
     metrics_and_data = {}
     
     train_metrics = train_epoch(
