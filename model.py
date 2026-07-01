@@ -429,6 +429,69 @@ class MaskEstimationModule(nn.Module):
         mask = torch.cat(mask_bands, dim=2)
         return mask
 
+class Backbone(nn.Module): 
+    def __init__(
+        self, 
+        num_heads: int, 
+        d_model: int, 
+        num_layers: int, 
+        max_seq_len: int,
+        checkpointing: bool = False, 
+        dropout: float = 0.1
+    ) -> None: 
+        self.time_backbone = torch.nn.ModuleList([
+            RoFormerLayer(num_heads, d_model, max_seq_len, dropout) for _ in range(num_layers)
+        ])
+
+        self.freq_backbone = torch.nn.ModuleList([
+            RoFormerLayer(num_heads, d_model, max_seq_len, dropout) for _ in range(num_layers)
+        ])
+
+    """
+    @params: 
+        x: (B, bands, L_fft, hidden_dim)
+    """
+    def forward(
+        self, 
+        latents: torch.Tensor
+    ) -> torch.Tensor: 
+
+        B, bands, L_fft, hidden_dim = latents.shape
+        for t_layer, b_layer in zip(self.time_backbone, self.freq_backbone): 
+            #Roformer over time
+            latents = latents.view(B*bands, L_fft, hidden_dim)
+            if self.training and self.checkpointing: 
+                t_latents = checkpoint(t_layer, latents, use_reentrant=False)
+            else: 
+                t_latents = t_layer(latents)
+
+            #Roformer over bands
+            t_latents = t_latents.view(B, bands, L_fft, hidden_dim)
+            t_latents = t_latents.transpose(1, 2).contiguous()
+            t_latents = t_latents.view(-1, bands, hidden_dim)
+            if self.training and self.checkpointing: 
+                b_latents = checkpoint(b_layer, t_latents, use_reentrant=False)
+            else:
+                b_latents = b_layer(t_latents)
+            
+            #final latents reshape -> (B, bands, L_fft, hidden_dim)
+            b_latents = b_latents.view(B, L_fft, bands, hidden_dim)
+            latents = b_latents.transpose(1, 2).contiguous()
+
+"""
+complex_mask_norm
+
+@brief: a function that takes masks mask values
+and normalizes them so they sum to 1. This 
+ensures mixture consistency for the isolated stems. 
+@params: 
+    x: (B, channels, F, L_fft, masks)
+"""
+def complex_mask_norm(x: torch.Tensor) -> torch.Tensor: 
+    masks = x.shape[-1]
+    individual_err = (1 - x.sum(dim=-1)) / masks
+    return x + individual_err
+
 """
 BSRoformer: 
     NOTE: cIRM is done with actual complex mutliplication
@@ -461,18 +524,14 @@ class BSRoformer(nn.Module):
             hidden_dim, band_dims, fc_multiplier, channels
         )
 
-        self.time_backbone = nn.ModuleList([
-            RoFormerLayer(
-                num_heads, hidden_dim, max_seq_len, dropout=dropout
-            ) for _ in range(self.num_layers)
-        ])
-
-        self.band_backbone = nn.ModuleList([
-            RoFormerLayer(
-                num_heads, hidden_dim, max_seq_len, dropout=dropout
-            ) for _ in range(self.num_layers)
-        ])
-    
+        self.backbone = Backbone(
+            num_heads, 
+            hidden_dim, 
+            num_layers, 
+            max_seq_len, 
+            checkpointing=checkpointing, 
+            dropout=dropout
+        ) 
     """
     @params: 
         x: (B, channels, L)
@@ -485,28 +544,8 @@ class BSRoformer(nn.Module):
         spectrograms = self.stft_layer(x)
         #(B, bands, L_fft, hidden_dim)
         latents = self.band_splitter(spectrograms)
+        latents = self.backbone(latents)
 
-        B, bands, L_fft, hidden_dim = latents.shape
-        for t_layer, b_layer in zip(self.time_backbone, self.band_backbone):
-            #Roformer over time
-            latents = latents.view(B*bands, L_fft, hidden_dim)
-            if self.training and self.checkpointing: 
-                t_latents = checkpoint(t_layer, latents, use_reentrant=False)
-            else: 
-                t_latents = t_layer(latents)
-
-            #Roformer over bands
-            t_latents = t_latents.view(B, bands, L_fft, hidden_dim)
-            t_latents = t_latents.transpose(1, 2).contiguous()
-            t_latents = t_latents.view(-1, bands, hidden_dim)
-            if self.training and self.checkpointing: 
-                b_latents = checkpoint(b_layer, t_latents, use_reentrant=False)
-            else:
-                b_latents = b_layer(t_latents)
-            
-            #final latents reshape -> (B, bands, L_fft, hidden_dim)
-            b_latents = b_latents.view(B, L_fft, bands, hidden_dim)
-            latents = b_latents.transpose(1, 2).contiguous()
 
         #(B, channels, F, L_fft, 2)
         mask = self.mask_estimator(latents)
@@ -519,6 +558,133 @@ class BSRoformer(nn.Module):
 
         return predicted_audio
 
+class MultiMask_SinglBackbone_BSRoformer(nn.Module): 
+    def __init__(
+        self, 
+        band_dims: list[int], 
+        num_heads: int, 
+        hidden_dim: int, 
+        max_seq_len: int, 
+        num_layers: int = 6,
+        num_masks: int = 4, 
+        n_fft: int = 2048, 
+        hop_length: int = 441, #10ms
+        win_length: int = 2048, 
+        fc_multiplier: int = 4, 
+        channels: int = 1,
+        window: str = "hann_window", 
+        checkpointing: bool = False, 
+        dropout: float = 0.1
+    ) -> None: 
+        super().__init__()
+        self.num_layers = num_layers
+        self.num_masks = num_masks
+        self.checkpointing = checkpointing
+
+        self.stft_layer = STFTModule(n_fft, hop_length, win_length, channels, window)
+        self.istft_layer = iSTFTModule(n_fft, hop_length, win_length, channels, window)
+        self.band_splitter = BandSplitModule(hidden_dim, band_dims, channels)
+
+        self.mask_estimators = torch.nn.ModuleList([
+            MaskEstimationModule(
+                hidden_dim, band_dims, fc_multiplier, channels
+            ) for _ in range(self.num_masks)
+        ])
+
+        self.backbone = Backbone(
+            num_heads, 
+            hidden_dim, 
+            num_layers, 
+            max_seq_len, 
+            checkpointing=checkpointing, 
+            dropout=dropout
+        ) 
+
+    """
+    @params: 
+        x: (B, channels, L)
+    @returns: 
+        the mini batch of target stems (B*num_masks, channels, L)
+    """
+    def forward(self, x: torch.Tensor) -> torch.Tensor: 
+        l = x.shape[-1]
+        #(B, channels, F, L_fft, 2)
+        spectrograms = self.stft_layer(x)
+        #(B, bands, L_fft, hidden_dim)
+        latents = self.band_splitter(spectrograms)
+        latents = self.backbone(latents)
+
+
+        masks = []
+        #(B, channels, F, L_fft, 2)
+        for estimator in self.mask_estimators: 
+            mask = estimator(latents)
+            #(B, channels, F, L_fft)
+            mask = torch.view_as_complex(mask.to(torch.float32))
+            masks.append(mask)
+
+        masks = torch.cat(masks, dim=-1)
+        masks = complex_mask_norm(masks)
+        masks = torch.split(masks, self.num_masks, dim=-1)
+
+        #spectrogram of input audio
+        #need to figure out the proper way to return and batch
+        spectrogram = torch.view_as_complex(spectrograms.to(torch.float32))
+        audio = []
+        for mask in masks: 
+            predicted_spectrogram = mask * spectrogram
+            predicted_audio = self.istft_layer(predicted_spectrogram, l)
+            audio.append(predicted_audio)
+
+        #want (B*masks, channels, L)
+        return audio
+
+class MultiMask_MutliBackbone_BSRoformer(nn.Module): 
+    def __init__(
+        self, 
+        band_dims: list[int], 
+        num_heads: int, 
+        hidden_dim: int, 
+        max_seq_len: int, 
+        num_layers: int = 6,
+        num_masks: int = 4, 
+        n_fft: int = 2048, 
+        hop_length: int = 441, #10ms
+        win_length: int = 2048, 
+        fc_multiplier: int = 4, 
+        channels: int = 1,
+        window: str = "hann_window", 
+        checkpointing: bool = False, 
+        dropout: float = 0.1
+    ) -> None: 
+        super().__init__()
+        self.num_layers = num_layers
+        self.checkpointing = checkpointing
+
+        self.stft_layer = STFTModule(n_fft, hop_length, win_length, channels, window)
+        self.istft_layer = iSTFTModule(n_fft, hop_length, win_length, channels, window)
+        self.band_splitter = BandSplitModule(hidden_dim, band_dims, channels)
+        self.mask_estimator = MaskEstimationModule(
+            hidden_dim, band_dims, fc_multiplier, channels
+        )
+
+        self.backbone = Backbone(
+            num_heads, 
+            hidden_dim, 
+            num_layers, 
+            max_seq_len, 
+            checkpointing=checkpointing, 
+            dropout=dropout
+        ) 
+    
+    """
+    @params: 
+        x: (B, channels, L)
+    @returns: 
+        the mini batch of target stems (B, channels, L, num_masks)
+    """
+    def forward(self, x: torch.Tensor) -> torch.Tensor: 
+        pass
 
 """
 MAELoss

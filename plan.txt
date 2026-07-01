@@ -1,3 +1,30 @@
-1. perform verification on all of the code to assert there are no silent errors
-2. Do a proof of concept training run on vocals on musdb-18
-3. Formalize the concept of DPO and send letter to Prof
+Plan for research: 
+
+    pre ablations: 
+        1. wait for prof to get back to you and implement other things 
+        while you do this 
+        2. implement multi mask architectures
+            -> possibly refactor code a little bit to handle increasing number of models
+        3. reaffirm DPO loss accuracy in light of complex implementations
+        4. implement new metrics for sound quality assesment
+        5. determine logical hyperparameters for multi mask models. They will need
+        at least slightly different hidden dimensions. 
+
+    ablations: 
+        1. Pre-train shared back bone multi mask archicture to asses base line SDR
+        and phase accuracy without fine tuning
+        2. Pre-train multi back bone architecture and asses
+        3. Create phase scrambling finetuning dataset
+        4. Curate a fidelity based human preference dataset
+
+        5. examine how to make a subjective RLHF dataset
+
+
+    Implementation Order: 
+        -> New architectures
+        -> multi mask datasets
+        -> phase dataset
+        -> affirm DPO
+        -> new metrics
+        
+        -> figure out online training process 
