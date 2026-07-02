@@ -487,10 +487,13 @@ ensures mixture consistency for the isolated stems.
 @params: 
     x: (B, channels, F, L_fft, masks)
 """
-def complex_mask_norm(x: torch.Tensor) -> torch.Tensor: 
+def complex_mask_norm_additive(x: torch.Tensor) -> torch.Tensor: 
     masks = x.shape[-1]
-    individual_err = (1 - x.sum(dim=-1)) / masks
+    individual_err = (1 - x.sum(dim=-1, keepdim=True)) / masks
     return x + individual_err
+
+def complex_mask_norm_multiplicative(x: torch.Tensor) -> torch.Tensor: 
+    pass
 
 """
 BSRoformer: 
@@ -623,9 +626,10 @@ class MultiMask_SinglBackbone_BSRoformer(nn.Module):
             mask = torch.view_as_complex(mask.to(torch.float32))
             masks.append(mask)
 
-        masks = torch.cat(masks, dim=-1)
-        masks = complex_mask_norm(masks)
-        masks = torch.split(masks, self.num_masks, dim=-1)
+        #(B, channels, F, L_fft, masks)
+        masks = torch.stack(masks, dim=-1)
+        masks = complex_mask_norm_additive(masks)
+        masks = torch.unbind(masks, dim=-1)
 
         #spectrogram of input audio
         #need to figure out the proper way to return and batch
@@ -636,7 +640,8 @@ class MultiMask_SinglBackbone_BSRoformer(nn.Module):
             predicted_audio = self.istft_layer(predicted_spectrogram, l)
             audio.append(predicted_audio)
 
-        #want (B*masks, channels, L)
+        #want (B, masks, channels, L)
+        audio = torch.stack(audio, dim=1)
         return audio
 
 class MultiMask_MutliBackbone_BSRoformer(nn.Module): 
@@ -660,22 +665,28 @@ class MultiMask_MutliBackbone_BSRoformer(nn.Module):
         super().__init__()
         self.num_layers = num_layers
         self.checkpointing = checkpointing
+        self.num_masks = num_masks
 
         self.stft_layer = STFTModule(n_fft, hop_length, win_length, channels, window)
         self.istft_layer = iSTFTModule(n_fft, hop_length, win_length, channels, window)
         self.band_splitter = BandSplitModule(hidden_dim, band_dims, channels)
-        self.mask_estimator = MaskEstimationModule(
-            hidden_dim, band_dims, fc_multiplier, channels
-        )
 
-        self.backbone = Backbone(
-            num_heads, 
-            hidden_dim, 
-            num_layers, 
-            max_seq_len, 
-            checkpointing=checkpointing, 
-            dropout=dropout
-        ) 
+        self.mask_estimators = torch.nn.ModuleList([
+            MaskEstimationModule(
+                hidden_dim, band_dims, fc_multiplier, channels
+            ) for _ in range(self.num_masks)
+        ])
+
+        self.backbones = torch.nn.ModuleList([
+            Backbone(
+                num_heads, 
+                hidden_dim, 
+                num_layers, 
+                max_seq_len, 
+                checkpointing=checkpointing, 
+                dropout=dropout
+            ) for _ in range(self.num_masks)
+        ])
     
     """
     @params: 
@@ -684,7 +695,39 @@ class MultiMask_MutliBackbone_BSRoformer(nn.Module):
         the mini batch of target stems (B, channels, L, num_masks)
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
-        pass
+        l = x.shape[-1]
+        #(B, channels, F, L_fft, 2)
+        spectrograms = self.stft_layer(x)
+        #(B, bands, L_fft, hidden_dim)
+        latents = self.band_splitter(spectrograms)
+
+        masks = []
+        #compute a mask for each backbone
+        #(B, channels, F, L_fft, 2)
+        for backbone, estimator in zip(self.backbones, self.mask_estimators): 
+            c_latents = backbone(latents)
+            mask = estimator(c_latents)
+            #(B, channels, F, L_fft)
+            mask = torch.view_as_complex(mask.to(torch.float32))
+            masks.append(mask)
+
+        #(B, channels, F, L_fft, masks)
+        masks = torch.stack(masks, dim=-1)
+        masks = complex_mask_norm_additive(masks)
+        masks = torch.unbind(masks, dim=-1)
+
+        #spectrogram of input audio
+        #need to figure out the proper way to return and batch
+        spectrogram = torch.view_as_complex(spectrograms.to(torch.float32))
+        audio = []
+        for mask in masks: 
+            predicted_spectrogram = mask * spectrogram
+            predicted_audio = self.istft_layer(predicted_spectrogram, l)
+            audio.append(predicted_audio)
+
+        #want (B, masks, channels, L)
+        audio = torch.stack(audio, dim=1)
+        return audio
 
 """
 MAELoss
@@ -789,7 +832,7 @@ class ContinousDPOLoss(nn.Module):
         pred_ref: torch.Tensor, 
         pred_train: torch.Tensor, 
         y_a: torch.Tensor, 
-        ay_r: torch.Tensor
+        y_r: torch.Tensor
     ) -> torch.Tensor: 
         """
         calculate inside MSE terms

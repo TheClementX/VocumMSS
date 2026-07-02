@@ -73,6 +73,15 @@ def run_inference_ola(
     #final output has padding stripped. 
     return output[..., :seq_len]
 
+def run_inference_ola_mult_mask(
+    model: nn.Module, 
+    mix: torch.Tensor, 
+    chunk_size: int = 441000, 
+    hop_size: int = 220500, 
+    batch_size: int = 8
+) -> torch.Tesnor: 
+    pass
+
 """
 infer_directory
 
