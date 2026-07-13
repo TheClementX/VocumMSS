@@ -96,6 +96,7 @@ class Metrics():
 
     """
     @params 
+        @pre: mask dimension must be combined with batch dimension
         real valued audio waveform
         preds : (B, chan, L), targets : (B, chan, L)
     """
@@ -109,6 +110,7 @@ class Metrics():
 
     """
     @params: 
+        @pre: mask dimension must be combined with batch dimension
         real valued audio waveform
         preds : (B, chan, L), targets : (B, chan, L)
     """
@@ -123,6 +125,7 @@ class Metrics():
 
     """
     @params: 
+        @pre: mask dimension must be combined with batch dimension
         complex spectrograms
         preds : (B, chan, F, L), targets : (B, chan, F, L)
     """
@@ -142,6 +145,7 @@ class Metrics():
 
     """
     @params: 
+        @pre: mask dimension must be combined with batch dimension
         complex spectrograms
         preds : (B, chan, F, L), targets : (B, chan, F, L)
     """
@@ -203,15 +207,15 @@ class Metrics():
         In order to increase efficiency, collapse multi mask tensors of
         shape (B, masks, chan, L) -> (B*masks, chan, L)
     """
-    def get_epoch_metrics(self) -> dict: 
+    def get_avg_metrics(self) -> dict: 
         self.metrics["avg_sdr"]  = self.sdr_calc.compute().item()
-        self.metrics["absolute_inverted_phase_sum"] = (
+        self.metrics["avg_absolute_inverted_phase_sum"] = (
             self.aaips_meter.avg
         )
         self.metrics["avg_phase_coherence"] = (
             self.pc_meter.avg
         )
-        self.metrics["per_bin_phase_coherence"] = (
+        self.metrics["avg_per_bin_phase_coherence"] = (
             self.per_bin_pc_meter.avg.tolist()
         )
 
@@ -295,6 +299,7 @@ train_epoch
 """
 def train_epoch(
     model: nn.Module, 
+    multi_mask: bool, 
     dataloader: DataLoader,
     optimizer: Optimizer, 
     scheduler: LRScheduler, 
@@ -328,7 +333,13 @@ def train_epoch(
         #mixed precision calculate loss
         with torch.amp.autocast(device_type=device, dtype=torch.bfloat16):
             predictions = model(mix)
+            #combine batch and mask dimensions
+            if multi_mask: 
+                _, _, chan, L = targets.shape
+                targets = targets.view(-1, chan, L)
+                predictions = predictions.view(-1, chan, L)
             loss = criterion(predictions, targets)
+
             if grad_acum: 
                 loss /= acum_steps
 
@@ -385,15 +396,15 @@ def train_epoch(
     return metrics
 
 """
-validate_epoch
+single_mask_validate_epoch
 
 @breif: 
-    Validates one epoch using SDR. 
+    Validates one epoch of a single mask model
 @returns 
     A dictionary containingn the average validation loss (val_avg_loss), 
     the average SDR (avg_sdr), and the peak memory usage (val_peak_mem)
 """
-def validate_epoch(
+def single_mask_validate_epoch(
     model: nn.Module, 
     dataloader: DataLoader,
     criterion: nn.Module, 
@@ -430,7 +441,8 @@ def validate_epoch(
 
                 loss = criterion(prediction, target)
 
-        cur_sdr = metrics_meter.signal_distortion_ratio(prediction, target)
+        cur_metrics = metrics_meter.get_batch_metrics(prediction, target)
+        avg_metrics = metrics_meter.get_avg_metrics()
         #calculate validation loss
         batch_loss = loss.item()
         loss_meter.update(batch_loss)
@@ -443,8 +455,10 @@ def validate_epoch(
         progress.set_postfix(
             loss=f"{batch_loss:.4f}", 
             avg_loss=f"{loss_meter.avg:.4f}", 
-            cur_sdr=f"{cur_sdr:.4f}", 
-            avg_sdr=f"{metrics_meter.get_metrics()['avg_sdr']:.4f}", 
+            cur_sdr=f"{cur_metrics['sdr']:.4f}", 
+            avg_sdr=f"{avg_metrics['avg_sdr']:.4f}", 
+            aaips=f"{cur_metrics['absolute_inverted_phase_sum']:.4f}", 
+            phase_coherence=f"{cur_metrics['phase_coherence']:.4f}", 
             cur_mem=f"{current_mem}GB", 
             max_mem=f"{peak_mem}GB"
         )
@@ -455,6 +469,90 @@ def validate_epoch(
         "avg_sdr": metrics_meter.get_metrics()["avg_sdr"], 
         "val_peak_mem": peak_mem, 
     }
+
+    metrics.update(metrics_meter.get_avg_metrics())
+
+    return metrics
+
+"""
+multi_mask_validate_epoch
+
+@breif: 
+    Validates one epoch of a multi mask model
+@returns 
+    A dictionary containingn the average validation loss (val_avg_loss), 
+    the average SDR (avg_sdr), and the peak memory usage (val_peak_mem)
+"""
+def multi_mask_validate_epoch(
+    model: nn.Module, 
+    dataloader: DataLoader,
+    criterion: nn.Module, 
+    scaler: GradScaler, 
+    device: str = "cuda"
+) -> dict: 
+    model.eval()
+    metrics_meter = Metrics()
+    loss_meter = AverageMeter()
+
+    progress = tqdm(
+        dataloader, 
+        desc="Validation Loop", 
+        dynamic_ncols=True, 
+        leave=False, 
+    )
+
+    current_mem = 0
+    peak_mem = 0
+    for example in progress: 
+        target, mix = example
+        target, mix = target.to(device), mix.to(device)
+
+        #mixed precision calculate loss
+        with torch.amp.autocast(device_type=device):
+            with torch.inference_mode(): 
+                prediction = run_inference_ola_multi_mask(
+                    model,  
+                    mix, 
+                    chunk_size = 6*44100, 
+                    hop_size = 3*44100, 
+                    batch_size = 4
+                )
+
+                _, _, chan, L = targets.shape
+                targets = targets.view(-1, chan, L)
+                predictions = predictions.view(-1, chan, L)
+                loss = criterion(prediction, target)
+
+        cur_metrics = metrics_meter.get_batch_metrics(prediction, target)
+        avg_metrics = metrics_meter.get_avg_metrics()
+        #calculate validation loss
+        batch_loss = loss.item()
+        loss_meter.update(batch_loss)
+
+        #track memory usage
+        if device == "cuda":
+            current_mem = torch.cuda.memory_allocated() / (1024 ** 3)
+            peak_mem = torch.cuda.max_memory_allocated() / (1024 ** 3)
+
+        progress.set_postfix(
+            loss=f"{batch_loss:.4f}", 
+            avg_loss=f"{loss_meter.avg:.4f}", 
+            cur_sdr=f"{cur_metrics['sdr']:.4f}", 
+            avg_sdr=f"{avg_metrics['avg_sdr']:.4f}", 
+            aaips=f"{cur_metrics['absolute_inverted_phase_sum']:.4f}", 
+            phase_coherence=f"{cur_metrics['phase_coherence']:.4f}", 
+            cur_mem=f"{current_mem}GB", 
+            max_mem=f"{peak_mem}GB"
+        )
+
+
+    metrics = {
+        "val_avg_loss": loss_meter.avg, 
+        "avg_sdr": metrics_meter.get_metrics()["avg_sdr"], 
+        "val_peak_mem": peak_mem, 
+    }
+
+    metrics.update(metrics_meter.get_avg_metrics())
 
     return metrics
 
