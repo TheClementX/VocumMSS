@@ -607,7 +607,7 @@ class MultiMask_SinglBackbone_BSRoformer(nn.Module):
     @params: 
         x: (B, channels, L)
     @returns: 
-        the mini batch of target stems (B*num_masks, channels, L)
+        the mini batch of target stems (B,  masks, channels, L)
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
         l = x.shape[-1]
@@ -692,7 +692,7 @@ class MultiMask_MutliBackbone_BSRoformer(nn.Module):
     @params: 
         x: (B, channels, L)
     @returns: 
-        the mini batch of target stems (B, channels, L, num_masks)
+        the mini batch of target stems (B, mask, channels, L)
     """
     def forward(self, x: torch.Tensor) -> torch.Tensor: 
         l = x.shape[-1]
@@ -732,15 +732,18 @@ class MultiMask_MutliBackbone_BSRoformer(nn.Module):
 """
 MAELoss
 
-@brief: 
-    This module computes a multi resolution MAE loss between 
-    predicted and target spectrograms. A fixed hop lenght is used
-    to ensure matching sizes. This creates a trade off between overlap
-    and fixed sizes. It could be worth while to explore an alternative
-    loss function without this characteristic. 
+    @brief: 
+        This module computes a multi resolution MAE loss between 
+        predicted and target spectrograms. A fixed hop lenght is used
+        to ensure matching sizes. This creates a trade off between overlap
+        and fixed sizes. It could be worth while to explore an alternative
+        loss function without this characteristic. 
 
-    L1 norm has been selected as the norm to be used. 
-NOTE: the window length and n_fft are the same in this context. 
+        L1 norm has been selected as the norm to be used. 
+        NOTE: the window length and n_fft are the same in this context. 
+
+    @multimask: to use in multi mask mode, flatten the multi mask 
+    audio prediction tensor and pass to the loss function. 
 """
 class MAELoss(nn.Module): 
     def __init__(
@@ -803,19 +806,15 @@ class MAELoss(nn.Module):
         loss = l2_wavform + l2_spectrogram
         return loss.mean()
 
-
 """
-ContinousDPOLoss
+ComplexDPOLoss
 
-This module calculates the direct preference optimization (DPO) loss
-between accepted and rejected spectrogams and reference / frozen and trained
-models / policies. 
-
-NOTE: 
-    There is currently no bounding of the input. Investigate input Tanh bounding
-    for loss stability. 
+@breif: 
+    This module calculates the direct preference optimization (DPO) loss
+    between accepted and rejected spectrogams and reference / frozen and trained
+    models / policies. This module is create for complex spectrograms. 
 """
-class ContinousDPOLoss(nn.Module): 
+class ComplexDPOLoss(nn.Module): 
     def __init__(self, alpha: float = 1.0): 
         super().__init__()
         self.alpha = alpha
@@ -826,6 +825,8 @@ class ContinousDPOLoss(nn.Module):
         pred_train (B, L, F): the predicted spectrogram from the training model
         y_a (B, L, F): the accepted / prefered spectrogram example
         y_r (B, L, F): the rejected / dispreffered spectrogram example
+    @returns 
+        loss : (1)
     """
     def forward(
         self, 
@@ -834,6 +835,18 @@ class ContinousDPOLoss(nn.Module):
         y_a: torch.Tensor, 
         y_r: torch.Tensor
     ) -> torch.Tensor: 
+
+        B, L, F = pred_ref.shape
+        """
+        Turn complex tensors into batches of real tensors for RealDPOLoss
+
+        (B, L, F) -> (B, L, F, 2) -> (B, 2, L, F) -> (B*2, L, F)
+        """
+        pred_ref = torch.view_as_real(pred_ref).permute(0, 3, 1, 2).contiguous().view(-1, L, F)
+        pred_train = torch.view_as_real(pred_train).permute(0, 3, 1, 2).contiguous().view(-1, L, F)
+        y_a = torch.view_as_real(y_a).permute(0, 3, 1, 2).contiguous().view(-1, L, F)
+        y_r = torch.view_as_real(y_r).permute(0, 3, 1, 2).contiguous().view(-1, L, F)
+
         """
         calculate inside MSE terms
         each value becomes of shape (B,) as an average is taken over the

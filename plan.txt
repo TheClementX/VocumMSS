@@ -21,10 +21,17 @@ Plan for research:
 
 
     Implementation Order: 
-        -> New architectures
-        -> multi mask datasets
-        -> phase dataset
-        -> affirm DPO
-        -> new metrics
-        
+        -> affirm DPO and MAE for new architectures
+            -> make real and complex DPO different
+
+        -> inference for multi mask models
+        -> edit train and validate functions
+        -> new training scripts
+            -single
+            -multi
+
+        -> start pre-training for multi mask models
         -> figure out online training process 
+
+        -> Diffusion model (flow matching or regular) for higher fidelity 
+        audio

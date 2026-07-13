@@ -40,19 +40,65 @@ class AverageMeter:
         self.count += n
         self.avg = self.sum / max(self.count, 1)
 
+
+class TensorAverageMeter:
+    def __init__(
+        self, 
+        dims: tuple[int], 
+        device: str = 'cuda'
+    ) -> None:
+        self.dims = dims
+        self.reset()
+
+    def reset(self) -> None:
+        self.val = torch.zeros(self.dims)
+        self.avg = torch.zeros(self.dims)
+        self.sum = torch.zeros(self.dims)
+        self.count = 0
+
+    def update(self, val: torch.Tensor, n: int = 1) -> None:
+        self.val = val
+        self.sum = self.sum + val * n
+        self.count += n
+        self.avg = self.sum / max(self.count, 1)
+
 """
 Metrics
 
 @brief: 
     a class to estimate metrics over a batch. 
-    At the moment the only relevant metric used is the
-    signal distortion ratio (SDR). 
+
+    Supported Metrics: 
+        -> SDR
+        -> average absolute inverted phase summation
+        -> phase coherence
 """
 class Metrics(): 
-    def __init__(self, device: str = "cuda") -> None: 
+    def __init__(
+        self, 
+        n_fft: int = 2048, 
+        hop_length: int = 512, 
+        win_length: int = 2048, 
+        device: str = "cuda"
+    ) -> None: 
+        self.n_fft = n_fft
+        self.bins = (n_fft//2) + 1
+        self.hop_length = hop_length
+        self.win_length = win_length
+        self.device = device
         self.metrics = dict()
-        self.sdr_calc = SignalDistortionRatio().to(device)
+        self.window_fn = torch.hann_window(self.win_length, device=self.device)
 
+        self.sdr_calc = SignalDistortionRatio().to(device)
+        self.aaips_meter = AverageMeter()
+        self.per_bin_pc_meter = TensorAverageMeter((self.bins), device=self.device)
+        self.pc_meter = AverageMeter()
+
+    """
+    @params 
+        real valued audio waveform
+        preds : (B, chan, L), targets : (B, chan, L)
+    """
     def signal_distortion_ratio(
         self, 
         preds: torch.Tensor, 
@@ -61,13 +107,122 @@ class Metrics():
         cur_sdr = self.sdr_calc(preds, targets).item()
         return cur_sdr
 
-    def get_metrics(self) -> dict: 
+    """
+    @params: 
+        real valued audio waveform
+        preds : (B, chan, L), targets : (B, chan, L)
+    """
+    def average_abs_inverted_phase_summation(
+        self, 
+        preds: torch.Tensor, 
+        targets: torch.Tensor
+    ) -> float: 
+        aaips = torch.abs(targets - preds).mean(dim=(0,1,2)).item()
+        self.aaips_meter.update(aaips)
+        return aaips
+
+    """
+    @params: 
+        complex spectrograms
+        preds : (B, chan, F, L), targets : (B, chan, F, L)
+    """
+    def per_bin_phase_coherence(
+        self, 
+        preds: torch.Tensor, 
+        targets: torch.Tensor
+    ) -> torch.Tensor: 
+        pred_phase = torch.angle(preds)
+        tar_phase = torch.angle(targets)
+        cos_dif = torch.cos(tar_phase - pred_phase)
+        coherence_vector = cos_dif.mean(dim=(0, 1, 3))
+        self.per_bin_pc_meter.update(coherence_vector)
+
+        return coherence_vector
+        
+
+    """
+    @params: 
+        complex spectrograms
+        preds : (B, chan, F, L), targets : (B, chan, F, L)
+    """
+    def avg_phase_coherence(
+        self, 
+        preds: torch.Tensor, 
+        targets: torch.Tensor
+    ) -> float: 
+        pred_phase = torch.angle(preds)
+        tar_phase = torch.angle(targets)
+
+        cos_dif = torch.cos(tar_phase - pred_phase)
+        phase_coherence = cos_dif.mean(dim=(0, 1, 2, 3)).item()
+        self.pc_meter.update(phase_coherence)
+
+        return phase_coherence
+
+    def get_batch_metrics(
+        self, preds: torch.Tensor, targets: torch.Tensor
+    ) -> dict: 
+        #get spectrograms
+        epoch_metrics = dict()
+        with torch.no_grad(): 
+            p_spec = torch.stft(
+                preds, 
+                self.n_fft, 
+                hop_length=self.hop_length,
+                win_length=self.win_length,
+                window=self.window_fn, 
+                center=True,
+                return_complex=True
+            )
+
+            t_spec = torch.stft(
+                targets, 
+                self.n_fft, 
+                hop_length=self.hop_length,
+                win_length=self.win_length,
+                window=self.window_fn, 
+                center=True,
+                return_complex=True
+            )
+
+            epoch_metrics["sdr"]  = self.signal_distortion_ratio(preds, targets)
+            epoch_metrics["absolute_inverted_phase_sum"] = (
+                self.average_abs_inverted_phase_summation(preds, targets)
+            )
+            epoch_metrics["phase_coherence"] = (
+                self.avg_phase_coherence(p_spec, t_spec)
+            )
+            epoch_metrics["per_bin_phase_coherence"] = (
+                self.per_bin_phase_coherence(p_spec, t_spec)
+            )
+
+        return epoch_metrics
+
+    """
+    @pre: 
+        In order to increase efficiency, collapse multi mask tensors of
+        shape (B, masks, chan, L) -> (B*masks, chan, L)
+    """
+    def get_epoch_metrics(self) -> dict: 
         self.metrics["avg_sdr"]  = self.sdr_calc.compute().item()
+        self.metrics["absolute_inverted_phase_sum"] = (
+            self.aaips_meter.avg
+        )
+        self.metrics["avg_phase_coherence"] = (
+            self.pc_meter.avg
+        )
+        self.metrics["per_bin_phase_coherence"] = (
+            self.per_bin_pc_meter.avg.tolist()
+        )
+
         return self.metrics
 
     def reset_metrics(self) -> None: 
         self.sdr_calc.reset()
         self.metrics = dict()
+        self.aaips_meter.reset()
+        self.per_bin_pc_meter.reset()
+        self.pc_meter.reset()
 
 """
 save_train_state
