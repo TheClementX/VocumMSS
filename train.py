@@ -396,19 +396,20 @@ def train_epoch(
     return metrics
 
 """
-single_mask_validate_epoch
+validate_epoch
 
-@breif: 
-    Validates one epoch of a single mask model
+@breif:
+    Validates one epoch of an MSS model. Allows for 
+    validation of both multi and single mask architectures
 @returns 
     A dictionary containingn the average validation loss (val_avg_loss), 
     the average SDR (avg_sdr), and the peak memory usage (val_peak_mem)
 """
-def single_mask_validate_epoch(
+def validate_epoch(
     model: nn.Module, 
+    multi_mask: bool,
     dataloader: DataLoader,
     criterion: nn.Module, 
-    scaler: GradScaler, 
     device: str = "cuda"
 ) -> dict: 
     model.eval()
@@ -429,99 +430,31 @@ def single_mask_validate_epoch(
         target, mix = target.to(device), mix.to(device)
 
         #mixed precision calculate loss
-        with torch.amp.autocast(device_type=device):
+        with torch.amp.autocast(device_type=device, device=torch.bfloat16):
             with torch.inference_mode(): 
-                prediction = run_inference_ola(
-                    model,  
-                    mix, 
-                    chunk_size = 6*44100, 
-                    hop_size = 3*44100, 
-                    batch_size = 4
-                )
+                if not multi_mask: 
+                    prediction = run_inference_ola(
+                        model,  
+                        mix, 
+                        chunk_size = 6*44100, 
+                        hop_size = 3*44100, 
+                        batch_size = 4
+                    )
 
-                loss = criterion(prediction, target)
+                    loss = criterion(prediction, target)
+                else: 
+                    prediction = run_inference_ola_multi_mask(
+                        model,  
+                        mix, 
+                        chunk_size = 6*44100, 
+                        hop_size = 3*44100, 
+                        batch_size = 4
+                    )
 
-        cur_metrics = metrics_meter.get_batch_metrics(prediction, target)
-        avg_metrics = metrics_meter.get_avg_metrics()
-        #calculate validation loss
-        batch_loss = loss.item()
-        loss_meter.update(batch_loss)
-
-        #track memory usage
-        if device == "cuda":
-            current_mem = torch.cuda.memory_allocated() / (1024 ** 3)
-            peak_mem = torch.cuda.max_memory_allocated() / (1024 ** 3)
-
-        progress.set_postfix(
-            loss=f"{batch_loss:.4f}", 
-            avg_loss=f"{loss_meter.avg:.4f}", 
-            cur_sdr=f"{cur_metrics['sdr']:.4f}", 
-            avg_sdr=f"{avg_metrics['avg_sdr']:.4f}", 
-            aaips=f"{cur_metrics['absolute_inverted_phase_sum']:.4f}", 
-            phase_coherence=f"{cur_metrics['phase_coherence']:.4f}", 
-            cur_mem=f"{current_mem}GB", 
-            max_mem=f"{peak_mem}GB"
-        )
-
-
-    metrics = {
-        "val_avg_loss": loss_meter.avg, 
-        "avg_sdr": metrics_meter.get_metrics()["avg_sdr"], 
-        "val_peak_mem": peak_mem, 
-    }
-
-    metrics.update(metrics_meter.get_avg_metrics())
-
-    return metrics
-
-"""
-multi_mask_validate_epoch
-
-@breif: 
-    Validates one epoch of a multi mask model
-@returns 
-    A dictionary containingn the average validation loss (val_avg_loss), 
-    the average SDR (avg_sdr), and the peak memory usage (val_peak_mem)
-"""
-def multi_mask_validate_epoch(
-    model: nn.Module, 
-    dataloader: DataLoader,
-    criterion: nn.Module, 
-    scaler: GradScaler, 
-    device: str = "cuda"
-) -> dict: 
-    model.eval()
-    metrics_meter = Metrics()
-    loss_meter = AverageMeter()
-
-    progress = tqdm(
-        dataloader, 
-        desc="Validation Loop", 
-        dynamic_ncols=True, 
-        leave=False, 
-    )
-
-    current_mem = 0
-    peak_mem = 0
-    for example in progress: 
-        target, mix = example
-        target, mix = target.to(device), mix.to(device)
-
-        #mixed precision calculate loss
-        with torch.amp.autocast(device_type=device):
-            with torch.inference_mode(): 
-                prediction = run_inference_ola_multi_mask(
-                    model,  
-                    mix, 
-                    chunk_size = 6*44100, 
-                    hop_size = 3*44100, 
-                    batch_size = 4
-                )
-
-                _, _, chan, L = targets.shape
-                targets = targets.view(-1, chan, L)
-                predictions = predictions.view(-1, chan, L)
-                loss = criterion(prediction, target)
+                    _, _, chan, L = target.shape
+                    target = target.view(-1, chan, L)
+                    prediction = prediction.view(-1, chan, L)
+                    loss = criterion(prediction, target)
 
         cur_metrics = metrics_meter.get_batch_metrics(prediction, target)
         avg_metrics = metrics_meter.get_avg_metrics()
