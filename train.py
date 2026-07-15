@@ -462,7 +462,7 @@ def validate_epoch(
     num_masks: int, 
     dataloader: DataLoader,
     criterion: nn.Module, 
-    chunk_size: int = 441000
+    chunk_size: int = 441000,
     device: str = "cuda"
 ) -> dict: 
     model.eval()
@@ -517,7 +517,7 @@ def validate_epoch(
         cur_metrics = metrics_meter.get_batch_metrics(prediction, target)
         avg_metrics = metrics_meter.get_avg_metrics()
         #calculate validation loss
-        batch_loss = loss.item()
+        batch_loss = loss
         loss_meter.update(batch_loss)
 
         #track memory usage
