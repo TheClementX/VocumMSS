@@ -439,6 +439,8 @@ class Backbone(nn.Module):
         checkpointing: bool = False, 
         dropout: float = 0.1
     ) -> None: 
+        super().__init__()
+        self.checkpointing = checkpointing
         self.time_backbone = torch.nn.ModuleList([
             RoFormerLayer(num_heads, d_model, max_seq_len, dropout) for _ in range(num_layers)
         ])
@@ -455,7 +457,6 @@ class Backbone(nn.Module):
         self, 
         latents: torch.Tensor
     ) -> torch.Tensor: 
-
         B, bands, L_fft, hidden_dim = latents.shape
         for t_layer, b_layer in zip(self.time_backbone, self.freq_backbone): 
             #Roformer over time
@@ -478,6 +479,7 @@ class Backbone(nn.Module):
             b_latents = b_latents.view(B, L_fft, bands, hidden_dim)
             latents = b_latents.transpose(1, 2).contiguous()
 
+        return latents
 """
 complex_mask_norm
 
@@ -561,7 +563,7 @@ class BSRoformer(nn.Module):
 
         return predicted_audio
 
-class MultiMask_SinglBackbone_BSRoformer(nn.Module): 
+class MultiMask_SingleBackbone_BSRoformer(nn.Module): 
     def __init__(
         self, 
         band_dims: list[int], 
@@ -786,18 +788,29 @@ class MAELoss(nn.Module):
 
         #(B*chan)
         wav_dif = l2_tar_aud - l2_pred_aud
+        del l2_pred_aud, l2_tar_aud
         l2_wavform = torch.abs(wav_dif).mean(dim=1)
+        del wav_dif
 
         spec_loss = []
         for transform in self.transforms: 
             #(B, channels, F, L)
-            tar = torch.view_as_complex(transform(target_audio).to(torch.float32))
-            pred = torch.view_as_complex(transform(predicted_audio).to(torch.float32))
+            tar_real = transform(target_audio).to(torch.float32)
+            tar = torch.view_as_complex(tar_real)
+            del tar_real
+            pred_real = transform(predicted_audio).to(torch.float32)
+            pred = torch.view_as_complex(pred_real)
+            del pred_real
 
             #(B, channels, F, L)
             spec_dif = tar - pred
+            del tar, pred
             l2_spec = torch.abs(spec_dif).mean(dim=(2,3))
+            del spec_dif
             spec_loss.append(l2_spec)
+
+            if not self.training: 
+                torch.cuda.empty_cache()
         
         #(S, B, channels)
         spec_loss = torch.stack(spec_loss, dim=0)

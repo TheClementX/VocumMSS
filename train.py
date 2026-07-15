@@ -4,6 +4,9 @@ train.py
 The functions for training and validating one epoch of a 
 BSRoformer. Validation uses signal distortion ratio implemented
 in torch metrics. We could possibly SISDR as well or independently. 
+
+Fragmentation: 
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 """
 
 import torch
@@ -13,7 +16,7 @@ from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.data import DataLoader
 from torch.amp import GradScaler
 from tqdm import tqdm
-from torchmetrics.audio import SignalDistortionRatio
+from torchmetrics.functional.audio import signal_distortion_ratio
 import os
 import torch.nn.functional as f
 from inference import * 
@@ -47,13 +50,14 @@ class TensorAverageMeter:
         dims: tuple[int], 
         device: str = 'cuda'
     ) -> None:
+        self.device = device
         self.dims = dims
         self.reset()
 
     def reset(self) -> None:
-        self.val = torch.zeros(self.dims)
-        self.avg = torch.zeros(self.dims)
-        self.sum = torch.zeros(self.dims)
+        self.val = torch.zeros(self.dims, device=self.device)
+        self.avg = torch.zeros(self.dims, device=self.device)
+        self.sum = torch.zeros(self.dims, device=self.device)
         self.count = 0
 
     def update(self, val: torch.Tensor, n: int = 1) -> None:
@@ -76,9 +80,9 @@ Metrics
 class Metrics(): 
     def __init__(
         self, 
-        n_fft: int = 2048, 
+        n_fft: int = 1024, 
         hop_length: int = 512, 
-        win_length: int = 2048, 
+        win_length: int = 1024, 
         device: str = "cuda"
     ) -> None: 
         self.n_fft = n_fft
@@ -89,7 +93,7 @@ class Metrics():
         self.metrics = dict()
         self.window_fn = torch.hann_window(self.win_length, device=self.device)
 
-        self.sdr_calc = SignalDistortionRatio().to(device)
+        self.sdr_meter = AverageMeter()
         self.aaips_meter = AverageMeter()
         self.per_bin_pc_meter = TensorAverageMeter((self.bins), device=self.device)
         self.pc_meter = AverageMeter()
@@ -100,12 +104,14 @@ class Metrics():
         real valued audio waveform
         preds : (B, chan, L), targets : (B, chan, L)
     """
-    def signal_distortion_ratio(
+    def get_signal_distortion_ratio(
         self, 
         preds: torch.Tensor, 
         targets: torch.Tensor
     ) -> float: 
-        cur_sdr = self.sdr_calc(preds, targets).item()
+        cur_sdr = signal_distortion_ratio(preds, targets)
+        cur_sdr = cur_sdr.mean(dim=(0,1))
+        self.sdr_meter.update(cur_sdr)
         return cur_sdr
 
     """
@@ -163,42 +169,52 @@ class Metrics():
 
         return phase_coherence
 
+    """
+    @pre:
+        preds and targets must be flattened to only have a batch dimension
+        must be called with torch.inference_mode()
+    """
     def get_batch_metrics(
         self, preds: torch.Tensor, targets: torch.Tensor
     ) -> dict: 
         #get spectrograms
         epoch_metrics = dict()
-        with torch.no_grad(): 
-            p_spec = torch.stft(
-                preds, 
-                self.n_fft, 
-                hop_length=self.hop_length,
-                win_length=self.win_length,
-                window=self.window_fn, 
-                center=True,
-                return_complex=True
-            )
+        B, C, L = preds.shape
+        p_spec = torch.stft(
+            preds.view(-1, L), 
+            self.n_fft, 
+            hop_length=self.hop_length,
+            win_length=self.win_length,
+            window=self.window_fn, 
+            center=True,
+            return_complex=True
+        )
+        _, F, L_fft = p_spec.shape
+        p_spec = p_spec.view(B, C, F, L_fft)
 
-            t_spec = torch.stft(
-                targets, 
-                self.n_fft, 
-                hop_length=self.hop_length,
-                win_length=self.win_length,
-                window=self.window_fn, 
-                center=True,
-                return_complex=True
-            )
+        B, C, L = targets.shape
+        t_spec = torch.stft(
+            targets.view(-1, L), 
+            self.n_fft, 
+            hop_length=self.hop_length,
+            win_length=self.win_length,
+            window=self.window_fn, 
+            center=True,
+            return_complex=True
+        )
+        _, F, L_fft = t_spec.shape
+        t_spec = t_spec.view(B, C, F, L_fft)
 
-            epoch_metrics["sdr"]  = self.signal_distortion_ratio(preds, targets)
-            epoch_metrics["absolute_inverted_phase_sum"] = (
-                self.average_abs_inverted_phase_summation(preds, targets)
-            )
-            epoch_metrics["phase_coherence"] = (
-                self.avg_phase_coherence(p_spec, t_spec)
-            )
-            epoch_metrics["per_bin_phase_coherence"] = (
-                self.per_bin_phase_coherence(p_spec, t_spec)
-            )
+        epoch_metrics["sdr"]  = self.get_signal_distortion_ratio(preds, targets)
+        epoch_metrics["absolute_inverted_phase_sum"] = (
+            self.average_abs_inverted_phase_summation(preds, targets)
+        )
+        epoch_metrics["phase_coherence"] = (
+            self.avg_phase_coherence(p_spec, t_spec)
+        )
+        epoch_metrics["per_bin_phase_coherence"] = (
+            self.per_bin_phase_coherence(p_spec, t_spec)
+        )
 
         return epoch_metrics
 
@@ -208,7 +224,7 @@ class Metrics():
         shape (B, masks, chan, L) -> (B*masks, chan, L)
     """
     def get_avg_metrics(self) -> dict: 
-        self.metrics["avg_sdr"]  = self.sdr_calc.compute().item()
+        self.metrics["avg_sdr"]  = self.sdr_meter.avg
         self.metrics["avg_absolute_inverted_phase_sum"] = (
             self.aaips_meter.avg
         )
@@ -222,7 +238,7 @@ class Metrics():
         return self.metrics
 
     def reset_metrics(self) -> None: 
-        self.sdr_calc.reset()
+        self.sdr_meter.reset()
         self.metrics = dict()
         self.aaips_meter.reset()
         self.per_bin_pc_meter.reset()
@@ -396,6 +412,41 @@ def train_epoch(
     return metrics
 
 """
+batch_process_loss
+@brief: 
+    A function to batch process loss for calcullating
+    loss a full lenght tracks. This function is intended 
+    to be used in inference only and will not backpropogate 
+    properly. 
+@params: 
+    preds : (B, chan, L)
+    tars : (B, chan, L)
+"""
+def batch_process_loss(
+    preds: torch.Tensor, 
+    tars: torch.Tensor, 
+    criterion: nn.Module, 
+    chunk_size: int, 
+) -> float: 
+    L = preds.shape[-1]
+    p_pad_len = chunk_size - (L % chunk_size) if (L % chunk_size) != 0 else 0
+    t_pad_len = chunk_size - (L % chunk_size) if (L % chunk_size) != 0 else 0 
+
+    pad_preds = f.pad(preds, (0, p_pad_len)) if p_pad_len > 0 else preds
+    pad_tars = f.pad(tars, (0, t_pad_len)) if t_pad_len > 0 else tars
+    seq_pad_len = pad_preds.shape[-1]
+
+    loss_meter = AverageMeter()
+    for i in range(0, seq_pad_len, chunk_size): 
+        p_chunk = pad_preds[..., i:i+chunk_size]
+        t_chunk = pad_tars[..., i:i+chunk_size]
+
+        loss = criterion(p_chunk, t_chunk)
+        loss_meter.update(loss.item())
+
+    return loss_meter.avg
+
+"""
 validate_epoch
 
 @breif:
@@ -408,12 +459,14 @@ validate_epoch
 def validate_epoch(
     model: nn.Module, 
     multi_mask: bool,
+    num_masks: int, 
     dataloader: DataLoader,
     criterion: nn.Module, 
+    chunk_size: int = 441000
     device: str = "cuda"
 ) -> dict: 
     model.eval()
-    metrics_meter = Metrics()
+    metrics_meter = Metrics(device=device)
     loss_meter = AverageMeter()
 
     progress = tqdm(
@@ -430,7 +483,7 @@ def validate_epoch(
         target, mix = target.to(device), mix.to(device)
 
         #mixed precision calculate loss
-        with torch.amp.autocast(device_type=device, device=torch.bfloat16):
+        with torch.amp.autocast(device_type=device, dtype=torch.bfloat16):
             with torch.inference_mode(): 
                 if not multi_mask: 
                     prediction = run_inference_ola(
@@ -446,6 +499,7 @@ def validate_epoch(
                     prediction = run_inference_ola_multi_mask(
                         model,  
                         mix, 
+                        num_masks, 
                         chunk_size = 6*44100, 
                         hop_size = 3*44100, 
                         batch_size = 4
@@ -454,8 +508,12 @@ def validate_epoch(
                     _, _, chan, L = target.shape
                     target = target.view(-1, chan, L)
                     prediction = prediction.view(-1, chan, L)
-                    loss = criterion(prediction, target)
+                    loss = batch_process_loss(
+                        prediction, target, 
+                        criterion, chunk_size
+                    )
 
+        print(prediction.shape)
         cur_metrics = metrics_meter.get_batch_metrics(prediction, target)
         avg_metrics = metrics_meter.get_avg_metrics()
         #calculate validation loss
@@ -468,7 +526,7 @@ def validate_epoch(
             peak_mem = torch.cuda.max_memory_allocated() / (1024 ** 3)
 
         progress.set_postfix(
-            loss=f"{batch_loss:.4f}", 
+            # loss=f"{batch_loss:.4f}", 
             avg_loss=f"{loss_meter.avg:.4f}", 
             cur_sdr=f"{cur_metrics['sdr']:.4f}", 
             avg_sdr=f"{avg_metrics['avg_sdr']:.4f}", 
@@ -478,10 +536,12 @@ def validate_epoch(
             max_mem=f"{peak_mem}GB"
         )
 
+        del prediction, target, mix #loss
+        torch.cuda.empty_cache()
+
 
     metrics = {
         "val_avg_loss": loss_meter.avg, 
-        "avg_sdr": metrics_meter.get_metrics()["avg_sdr"], 
         "val_peak_mem": peak_mem, 
     }
 
