@@ -646,7 +646,7 @@ class MultiMask_SingleBackbone_BSRoformer(nn.Module):
         audio = torch.stack(audio, dim=1)
         return audio
 
-class MultiMask_MutliBackbone_BSRoformer(nn.Module): 
+class MultiMask_MultiBackbone_BSRoformer(nn.Module): 
     def __init__(
         self, 
         band_dims: list[int], 

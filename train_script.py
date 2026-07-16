@@ -48,12 +48,12 @@ config ={
 
     #hyperparams
     'lr': 5e-4, 
-    'batch_size': 16, 
+    'batch_size': 4, 
     'sample_rate': 44100.0,
     'epochs': 300, 
     'warmup_epochs': 10, 
     'grad_acum': True, 
-    'grad_acum_steps': 4, 
+    'grad_acum_steps': 16, 
 
     #dataset_params
     'root': "/ocean/projects/cis260059p/lundgren/Vocum/musdb18-hq", 
@@ -117,7 +117,7 @@ val_loader = DataLoader(
     shuffle=False
 )
 
-model = MultiMask_SingleBackbone_BSRoformer(
+model = MultiMask_MultiBackbone_BSRoformer(
     config['band_dims'], 
     config['num_heads'], 
     config['hidden_dim'], 
