@@ -563,17 +563,28 @@ class MaskSampler(nn.Module):
     """
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]: 
         x_sigmoid = fn.sigmoid(x)
-        a_param, b_param = torch.split(x_sigmoid, 2, dim=-1)
-        beta_dist = dist.beta.Beta(a_param, b_param)
+        param_mag, param_phase = torch.split(x_sigmoid, 2, dim=-1)
+        a_mag, b_mag = self.get_a_b(param_mag)
+        a_phase, b_phase = self.get_a_b(param_phase)
+        beta_dist_magnitude = dist.beta.Beta(a_mag, b_mag)
+        beta_dist_phase = dist.beta.Beta(a_phase, b_phase)
 
         if self.training: 
-            sampled_magnitudes = beta_dist.rsample()
-            sampled_phases = beta_dist.rsample()
+            #calculate sampled values
+            sampled_magnitudes = beta_dist_magnitude.rsample()
+            sampled_phases = beta_dist_phase.rsample()
             sampled_mask = torch.concat(sampled_magnitudes, sampled_phases, dim=-1)
-            sampled_densities = torch.exp(beta_dist.log_prob(sampled_mask))
+
+            #caculate densities per beta distribution
+            sampled_densities_mag = torch.exp(beta_dist_magnitude.log_prob(sampled_magnitudes))
+            sampled_densities_phase = torch.exp(beta_dist_phase.log_prob(sampled_phases))
+            sampled_densities = torch.concat(sampled_densities_mag, sampled_densities_phase, dim=-1)
             sampled_density = torch.prod(sampled_densities, dim=(1,2,3))
+
+            #scale phases
             sampled_mask[..., 1] = sampled_mask[..., 1] * torch.pi
 
+        #fix density calculation for deterministic mask
         deterministic_densities = torch.exp(beta_dist.log_prob(x_sigmoid))
         deterministic_density = torch.prod(deterministic_densities, dim=(1,2,3))
         x_sigmoid[..., 1] = x_sigmoid[..., 1] * torch.pi
