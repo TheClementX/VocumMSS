@@ -9,6 +9,7 @@ and other trained models.
 import torch 
 import torch.nn as nn
 import torch.nn.functional as fn
+import torch.distributions as dist
 from torch.utils.checkpoint import checkpoint
 
 """
@@ -429,6 +430,8 @@ class MaskEstimationModule(nn.Module):
         mask = torch.cat(mask_bands, dim=2)
         return mask
 
+
+
 """
 BSRoformer: 
     NOTE: cIRM is done with actual complex mutliplication
@@ -519,6 +522,208 @@ class BSRoformer(nn.Module):
 
         return predicted_audio
 
+"""
+MaskSampler
+
+TODO fix mask return 
+
+@brief: 
+    a class to take in logits from a spectorgram transformer
+    and predict magnitude and phase values. 
+@param: 
+    k: the hyperparameter that controls exploration amount
+"""
+class MaskSampler(nn.Module): 
+    def __init__(
+        self,
+        k: int,
+    ) -> None: 
+        self.k = k
+
+    def get_a_b(
+        self, 
+        x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]: 
+        a = 1 + (self.k * x)
+        b = 1 + (self.k * (1 - x))
+
+        return a, b
+
+    """
+    @param: 
+        x : (B, chan, F, L_fft, 2) a real valued tensor of shape 
+    @returns: 
+        if training: both the deterministic mask and exploration mask
+        and their densities. 
+        if infering: just the deterministic mask and its density
+
+        masks : (B, chan, F, L_fft, 2), 
+            -> mask[..., 0] is the rIRM
+            -> mask[..., 1] is the predicted phase
+    """
+    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]: 
+        x_sigmoid = fn.sigmoid(x)
+        a_param, b_param = torch.split(x_sigmoid, 2, dim=-1)
+        beta_dist = dist.beta.Beta(a_param, b_param)
+
+        if self.training: 
+            sampled_magnitudes = beta_dist.rsample()
+            sampled_phases = beta_dist.rsample()
+            sampled_mask = torch.concat(sampled_magnitudes, sampled_phases, dim=-1)
+            sampled_densities = torch.exp(beta_dist.log_prob(sampled_mask))
+            sampled_density = torch.prod(sampled_densities, dim=(1,2,3))
+            sampled_mask[..., 1] = sampled_mask[..., 1] * torch.pi
+
+        deterministic_densities = torch.exp(beta_dist.log_prob(x_sigmoid))
+        deterministic_density = torch.prod(deterministic_densities, dim=(1,2,3))
+        x_sigmoid[..., 1] = x_sigmoid[..., 1] * torch.pi
+
+        if self.training: 
+            return {
+                'd_mask': x_sigmoid, 
+                's_mask': sampled_mask, 
+                'd_density': deterministic_density, 
+                's_density': sampled_density
+            }
+        else:
+            return {
+                'd_mask': x_sigmoid, 
+                'd_density': deterministic_density
+            }
+
+"""
+StochasticBSRoformer: 
+
+TODO implement 
+
+@brief: 
+    A BSRoformer with a stochastic map adaptation at the 
+    end to facilitate preference optimization. 
+"""
+class StochasticBSRoformer(nn.Module): 
+    def __init__(
+        self, 
+        band_dims: list[int], 
+        num_heads: int, 
+        hidden_dim: int, 
+        max_seq_len: int, 
+        num_layers: int = 6,
+        n_fft: int = 2048, 
+        hop_length: int = 441, #10ms
+        win_length: int = 2048, 
+        fc_multiplier: int = 4, 
+        k: int = 1, 
+        channels: int = 1,
+        window: str = "hann_window", 
+        checkpointing: bool = False, 
+        dropout: float = 0.1
+    ) -> None: 
+        super().__init__()
+        self.num_layers = num_layers
+        self.checkpointing = checkpointing
+        self.k = k
+
+        self.stft_layer = STFTModule(n_fft, hop_length, win_length, channels, window)
+        self.istft_layer = iSTFTModule(n_fft, hop_length, win_length, channels, window)
+        self.band_splitter = BandSplitModule(hidden_dim, band_dims, channels)
+        self.mask_estimator = MaskEstimationModule(
+            hidden_dim, band_dims, fc_multiplier, channels
+        )
+        self.mask_sampler = MaskSampler(self.k)
+
+        self.time_backbone = nn.ModuleList([
+            RoFormerLayer(
+                num_heads, hidden_dim, max_seq_len, dropout=dropout
+            ) for _ in range(self.num_layers)
+        ])
+
+        self.band_backbone = nn.ModuleList([
+            RoFormerLayer(
+                num_heads, hidden_dim, max_seq_len, dropout=dropout
+            ) for _ in range(self.num_layers)
+        ])
+    
+    """
+    @breif: 
+        Instead of prediciting the real and imaginary 
+        components of a cIRM, this model uses a bsroformer
+        backbone to predict raw logits which are then sent to 
+        a reparametrization masking layer. During training a deterministic
+        and exploratory mask will be predicted. During inference only 
+        the deterministic mask is predicted. 
+
+        The math used to formalize this is formalized in the MARS-sep paper. 
+        It is all beta distribution reparametrization sampling. 
+    @params: 
+        x: (B, channels, L)
+    @returns: 
+        d_masks: the batch of deterministic audio predictions
+        d_densities: the batch of deterministic densities
+        if training : s_masks: the batch of sampled masks from mask_sampler
+        if training : s_densities: the batch of sampled densities from mask_sampler
+    """
+    def forward(self, x: torch.Tensor) -> torch.Tensor: 
+        l = x.shape[-1]
+        #(B, channels, F, L_fft, 2)
+        spectrograms = self.stft_layer(x)
+        #(B, bands, L_fft, hidden_dim)
+        latents = self.band_splitter(spectrograms)
+
+        B, bands, L_fft, hidden_dim = latents.shape
+        for t_layer, b_layer in zip(self.time_backbone, self.band_backbone):
+            #Roformer over time
+            latents = latents.view(B*bands, L_fft, hidden_dim)
+            if self.training and self.checkpointing: 
+                t_latents = checkpoint(t_layer, latents, use_reentrant=False)
+            else: 
+                t_latents = t_layer(latents)
+
+            #Roformer over bands
+            t_latents = t_latents.view(B, bands, L_fft, hidden_dim)
+            t_latents = t_latents.transpose(1, 2).contiguous()
+            t_latents = t_latents.view(-1, bands, hidden_dim)
+            if self.training and self.checkpointing: 
+                b_latents = checkpoint(b_layer, t_latents, use_reentrant=False)
+            else:
+                b_latents = b_layer(t_latents)
+            
+            #final latents reshape -> (B, bands, L_fft, hidden_dim)
+            b_latents = b_latents.view(B, L_fft, bands, hidden_dim)
+            latents = b_latents.transpose(1, 2).contiguous()
+
+        #(B, channels, F, L_fft, 2)
+        mask_logits = self.mask_estimator(latents)
+        masks = self.mask_sampler(mask_logits)
+        input_magnitude = spectrograms[..., 0]
+
+        #reconstruct deterministic audio
+        d_mask = masks['d_mask']
+        d_rIRM, d_phases = torch.split(d_mask, 2, dim=-1)
+        d_magnitudes = input_magnitude * d_rIRM
+        d_spectrogram = torch.polar(d_magnitudes, d_phases)
+        d_audio = self.istft_layer(d_spectrogram)
+
+        #reconstruct sampled audio
+        if self.training: 
+            s_mask = masks['s_mask']
+            s_rIRM, s_phases = torch.split(s_mask, 2, dim=-1)
+            s_magnitudes = input_magnitude * s_rIRM
+            s_spectrogram = torch.polar(s_magnitudes, s_phases)
+            s_audio = self.istft_layer(s_spectrogram)
+        
+
+        if self.training: 
+            return {
+                'd_audio': d_audio, 
+                's_audio': s_audio, 
+                'd_density': masks['d_density'], 
+                's_density': masks['s_density']
+            }
+        else: 
+            return {
+                'd_audio': d_audio, 
+                'd_density': masks['d_density']
+            }
 
 """
 MAELoss
@@ -594,6 +799,12 @@ class MAELoss(nn.Module):
         loss = l2_wavform + l2_spectrogram
         return loss.mean()
 
+class DPOLoss(nn.Module): 
+    def __init__(self, beta: float = 1.0): 
+        super().__init__()
+
+    def forward(self, x): 
+        pass
 
 """
 ContinousDPOLoss
@@ -623,7 +834,7 @@ class ContinousDPOLoss(nn.Module):
         pred_ref: torch.Tensor, 
         pred_train: torch.Tensor, 
         y_a: torch.Tensor, 
-        ay_r: torch.Tensor
+        y_r: torch.Tensor
     ) -> torch.Tensor: 
         """
         calculate inside MSE terms
