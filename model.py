@@ -525,11 +525,15 @@ class BSRoformer(nn.Module):
 """
 MaskSampler
 
-TODO fix mask return 
-
 @brief: 
     a class to take in logits from a spectorgram transformer
-    and predict magnitude and phase values. 
+    and predict magnitude and phase values. The module first clamps
+    all logits within 0 to 1 using the sigmoid function. Then, the 
+    module splits the 2 dimensional last dimension. The corresponding
+    set of scalars are then used to parameterize beta distributions for
+    sampling a magnitude scaler and phase position respectively. The batchwise
+    density for these spectrograms is computed as the product of the density
+    of each mask value. 
 @param: 
     k: the hyperparameter that controls exploration amount
 """
@@ -538,6 +542,7 @@ class MaskSampler(nn.Module):
         self,
         k: int,
     ) -> None: 
+        super().__init__()
         self.k = k
 
     def get_a_b(
@@ -553,17 +558,19 @@ class MaskSampler(nn.Module):
     @param: 
         x : (B, chan, F, L_fft, 2) a real valued tensor of shape 
     @returns: 
-        if training: both the deterministic mask and exploration mask
-        and their densities. 
+        if training: both the deterministic mask and sampled / exploration 
+        mask and their densities. 
         if infering: just the deterministic mask and its density
+
+        densities: are in log space to avoid underflow
 
         masks : (B, chan, F, L_fft, 2), 
             -> mask[..., 0] is the rIRM
             -> mask[..., 1] is the predicted phase
     """
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]: 
-        x_sigmoid = fn.sigmoid(x)
-        param_mag, param_phase = torch.split(x_sigmoid, 2, dim=-1)
+        x_sigmoid = torch.sigmoid(x)
+        param_mag, param_phase = torch.split(x_sigmoid, 1, dim=-1)
         a_mag, b_mag = self.get_a_b(param_mag)
         a_phase, b_phase = self.get_a_b(param_phase)
         beta_dist_magnitude = dist.beta.Beta(a_mag, b_mag)
@@ -573,39 +580,43 @@ class MaskSampler(nn.Module):
             #calculate sampled values
             sampled_magnitudes = beta_dist_magnitude.rsample()
             sampled_phases = beta_dist_phase.rsample()
-            sampled_mask = torch.concat(sampled_magnitudes, sampled_phases, dim=-1)
 
             #caculate densities per beta distribution
-            sampled_densities_mag = torch.exp(beta_dist_magnitude.log_prob(sampled_magnitudes))
-            sampled_densities_phase = torch.exp(beta_dist_phase.log_prob(sampled_phases))
-            sampled_densities = torch.concat(sampled_densities_mag, sampled_densities_phase, dim=-1)
-            sampled_density = torch.prod(sampled_densities, dim=(1,2,3))
+            sampled_densities_mag = beta_dist_magnitude.log_prob(sampled_magnitudes)
+            sampled_densities_phase = beta_dist_phase.log_prob(sampled_phases)
+            sampled_densities = torch.concat((sampled_densities_mag, sampled_densities_phase), dim=-1)
+            #operate in log space
+            sampled_density = torch.sum(sampled_densities, dim=(1,2,3,4))
 
-            #scale phases
-            sampled_mask[..., 1] = sampled_mask[..., 1] * torch.pi
+            #scale sampled phases
+            sampled_phases = sampled_phases * torch.pi * 2
+            sampled_mask = torch.concat((sampled_magnitudes, sampled_phases), dim=-1)
 
-        #fix density calculation for deterministic mask
-        deterministic_densities = torch.exp(beta_dist.log_prob(x_sigmoid))
-        deterministic_density = torch.prod(deterministic_densities, dim=(1,2,3))
-        x_sigmoid[..., 1] = x_sigmoid[..., 1] * torch.pi
+        #calculate densities for deterministic masks
+        deterministic_densities_mag = beta_dist_magnitude.log_prob(param_mag)
+        deterministic_densities_phase = beta_dist_phase.log_prob(param_phase)
+        deterministic_densities = torch.concat((deterministic_densities_mag, deterministic_densities_phase), dim=-1)
+        #operate in log space
+        deterministic_density = torch.sum(deterministic_densities, dim=(1,2,3,4))
+
+        param_phase = param_phase * 2 * torch.pi
+        deterministic_mask = torch.concat((param_mag, param_phase), dim=-1)
 
         if self.training: 
             return {
-                'd_mask': x_sigmoid, 
+                'd_mask': deterministic_mask, 
                 's_mask': sampled_mask, 
                 'd_density': deterministic_density, 
                 's_density': sampled_density
             }
         else:
             return {
-                'd_mask': x_sigmoid, 
+                'd_mask': deterministic_mask, 
                 'd_density': deterministic_density
             }
 
 """
 StochasticBSRoformer: 
-
-TODO implement 
 
 @brief: 
     A BSRoformer with a stochastic map adaptation at the 
@@ -623,7 +634,7 @@ class StochasticBSRoformer(nn.Module):
         hop_length: int = 441, #10ms
         win_length: int = 2048, 
         fc_multiplier: int = 4, 
-        k: int = 1, 
+        k: int = 1, #a hyperparameter that controls exploration
         channels: int = 1,
         window: str = "hann_window", 
         checkpointing: bool = False, 
@@ -673,8 +684,7 @@ class StochasticBSRoformer(nn.Module):
         if training : s_masks: the batch of sampled masks from mask_sampler
         if training : s_densities: the batch of sampled densities from mask_sampler
     """
-    def forward(self, x: torch.Tensor) -> torch.Tensor: 
-        l = x.shape[-1]
+    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]: 
         #(B, channels, F, L_fft, 2)
         spectrograms = self.stft_layer(x)
         #(B, bands, L_fft, hidden_dim)
@@ -705,11 +715,11 @@ class StochasticBSRoformer(nn.Module):
         #(B, channels, F, L_fft, 2)
         mask_logits = self.mask_estimator(latents)
         masks = self.mask_sampler(mask_logits)
-        input_magnitude = spectrograms[..., 0]
+        input_magnitude = torch.abs(torch.view_as_complex(spectrograms))
 
         #reconstruct deterministic audio
         d_mask = masks['d_mask']
-        d_rIRM, d_phases = torch.split(d_mask, 2, dim=-1)
+        d_rIRM, d_phases = d_mask[..., 0], d_mask[..., 1]
         d_magnitudes = input_magnitude * d_rIRM
         d_spectrogram = torch.polar(d_magnitudes, d_phases)
         d_audio = self.istft_layer(d_spectrogram)
@@ -717,7 +727,7 @@ class StochasticBSRoformer(nn.Module):
         #reconstruct sampled audio
         if self.training: 
             s_mask = masks['s_mask']
-            s_rIRM, s_phases = torch.split(s_mask, 2, dim=-1)
+            s_rIRM, s_phases = s_mask[..., 0], s_mask[..., 1]
             s_magnitudes = input_magnitude * s_rIRM
             s_spectrogram = torch.polar(s_magnitudes, s_phases)
             s_audio = self.istft_layer(s_spectrogram)
@@ -813,9 +823,32 @@ class MAELoss(nn.Module):
 class DPOLoss(nn.Module): 
     def __init__(self, beta: float = 1.0): 
         super().__init__()
+        self.beta = beta
 
-    def forward(self, x): 
-        pass
+    """
+    @param: 
+        pi_theta_yw : (B,) : the accepted example trainable policy densities
+        pi_ref_yw : (B,) : the accepted example reference policy densities
+        pi_theta_yl : (B,) : the rejected example trainable policy densities
+        pi_ref_yl : (B,) : the rejected example reference policy densities
+
+        all inputs are log probabilities for numerical stability
+    """
+    def forward(
+        self, 
+        pi_theta_yw: torch.Tensor, 
+        pi_ref_yw: torch.Tensor, 
+        pi_theta_yl: torch.Tensor, 
+        pi_ref_yl: torch.Tensor
+    ) -> torch.Tensor: 
+        yw_ratio = self.beta * (pi_theta_yw - pi_ref_yw)
+        yl_ratio = self.beta * (pi_theta_yl - pi_ref_yl)
+
+        difference = fn.logsigmoid(yw_ratio - yl_ratio)
+
+        dpo_loss = -1 * difference.mean(dim=0)
+
+        return dpo_loss
 
 """
 ContinousDPOLoss
