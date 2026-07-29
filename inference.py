@@ -96,6 +96,7 @@ def infer_directory(
     save_directory: str, 
     chunk_size: int, 
     hop_size: int, 
+    tag: str, 
     sample_rate: int = 44100, 
     batch_size: int = 8,
     device: str = 'cuda'
@@ -130,5 +131,5 @@ def infer_directory(
         #remove batch dimension and encoder
         audio = audio.squeeze(0).to('cpu')
         encoder = AudioEncoder(audio, sample_rate=sample_rate)
-        encoder.to_file(os.path.join(save_directory, song_dir + '_inf.wav'))
+        encoder.to_file(os.path.join(save_directory, song_dir + tag))
     

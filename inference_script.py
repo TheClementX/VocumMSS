@@ -20,6 +20,7 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 AUDIO_LOAD_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/musdb18-hq/test/"
 AUDIO_SAVE_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/inference_files" 
 MODEL_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/checkpoints/best_sdr_model.pth"
+INF_TAG = '_vocals_inf.wav'
 FILE_NAME = "im_alright"
 SINGLE_INFERENCE = False
 
@@ -95,6 +96,7 @@ if __name__ == "__main__":
             config['chunk_size'], 
             config['hop_size'], 
             config['sample_rate'], 
+            INF_TAG, 
             batch_size = config['batch_size'], 
             device=DEVICE
         )
