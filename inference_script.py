@@ -4,6 +4,10 @@ inference_script.py
 The script that is meant to run inference for our model. This script is not
 meant for production use. It is only meant to verify experimentation a provide
 a tangible metric for validation
+
+Note: 
+    run before starting: 
+    export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
 """
 
 import torch
@@ -17,9 +21,9 @@ from inference import *
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-AUDIO_LOAD_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/musdb18-hq/test/"
-AUDIO_SAVE_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/inference_files" 
-MODEL_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/checkpoints/best_sdr_model.pth"
+AUDIO_LOAD_PATH = "/home/clem3nti/projects/vocum/trial_songs"
+AUDIO_SAVE_PATH = "/home/clem3nti/projects/vocum/trial_songs" 
+MODEL_PATH = "/home/clem3nti/projects/vocum/model_weights/vocals_single_mask/best_sdr_model.pth"
 INF_TAG = '_vocals_inf.wav'
 FILE_NAME = "im_alright"
 SINGLE_INFERENCE = False
@@ -41,8 +45,8 @@ if __name__ == "__main__":
         'max_seq_len': 441000, 
 
         #inference parameters
-        'chunk_size': 441000, 
-        'hop_size': 220500, 
+        'chunk_size': 176400, 
+        'hop_size': 88200, 
         'batch_size': 8
     }
     config['band_dims'] = get_bins(config['sample_rate'], config['n_fft'])
@@ -95,8 +99,8 @@ if __name__ == "__main__":
             AUDIO_SAVE_PATH, 
             config['chunk_size'], 
             config['hop_size'], 
-            config['sample_rate'], 
             INF_TAG, 
+            config['sample_rate'], 
             batch_size = config['batch_size'], 
             device=DEVICE
         )

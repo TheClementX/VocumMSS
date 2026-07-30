@@ -92,7 +92,7 @@ infer_directory
 """
 def infer_directory(
     model: nn.Module, 
-    directory: str, 
+    load_directory: str, 
     save_directory: str, 
     chunk_size: int, 
     hop_size: int, 
@@ -102,7 +102,7 @@ def infer_directory(
     device: str = 'cuda'
 ) -> None: 
     os.makedirs(save_directory, exist_ok=True)
-    song_dirs = os.listdir(directory)
+    song_dirs = os.listdir(load_directory)
 
     progress = tqdm(
         song_dirs, 
@@ -112,7 +112,7 @@ def infer_directory(
     )
 
     for song_dir in progress: 
-        audio_path = os.path.join(directory, song_dir, 'mixture.wav')
+        audio_path = os.path.join(load_directory, song_dir, 'mixture.wav')
         decoder = AudioDecoder(audio_path)
         audio_tensor = decoder.get_all_samples().data
         audio_tensor = audio_tensor.to(device)
@@ -131,5 +131,5 @@ def infer_directory(
         #remove batch dimension and encoder
         audio = audio.squeeze(0).to('cpu')
         encoder = AudioEncoder(audio, sample_rate=sample_rate)
-        encoder.to_file(os.path.join(save_directory, song_dir + tag))
+        encoder.to_file(os.path.join(save_directory, song_dir, song_dir + tag))
     
