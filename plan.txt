@@ -1,3 +1,33 @@
-1. perform verification on all of the code to assert there are no silent errors
-2. Do a proof of concept training run on vocals on musdb-18
-3. Formalize the concept of DPO and send letter to Prof
+1. Reparameterization sampling model for generating sampled masks has been formalized
+
+2. Next Step: Formalize a training pipeline that allows for verification
+of stem separation formalization as RL task without the need for human 
+lablers. 
+
+3. Pipelines to build: 
+
+    Pipeline 1 : Distance based DPO Stem separation
+
+    IDEA: Given a random initialized model, in theory the model should
+    be able to learn to stem separate any instrument by utilizing
+    a ranking function that is simply the distance between the respective
+    generated masked audio. The closer ranked mask is preferred and 
+    will be favored by the DPO loss. 
+
+    Pipeline 2 : Frequency response distance DPO stem separation
+
+    IDEA: Given a random innitialized model, in theory the model 
+    should be able to learn to stem separate any timbral finger print
+    via comparison of generated masked audio to the target audio. 
+    I propose that if you can construct a average case frequency response for the 
+    target audio, you can compare the frequency response of the generated
+    signals to the given frequency response in order to rank them. 
+    This approach could in theory eliminate the need for stem separated 
+    audio in training as all you need is to gather the frequency response of your 
+    target audio. 
+
+    Pipeline 3 : complexDPO phase finetuning
+
+    create a pipeline that takes target audio and scrambles its phase. 
+    A complexDPO loss will be used to optimize the objective where the 
+    unscrambled audio will be the prefered input. 

@@ -19,7 +19,7 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 AUDIO_LOAD_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/musdb18-hq/test/"
 AUDIO_SAVE_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/inference_files" 
-MODEL_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/checkpoints/best_sdr_model.pth"
+MODEL_PATH = "/ocean/projects/cis260059p/lundgren/Vocum/checkpoints/vocals_single_mask/best_sdr_model.pth"
 FILE_NAME = "im_alright"
 SINGLE_INFERENCE = False
 

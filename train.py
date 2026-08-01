@@ -13,7 +13,7 @@ from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.data import DataLoader
 from torch.amp import GradScaler
 from tqdm import tqdm
-from torchmetrics.audio import SignalDistortionRatio
+from torchmetrics.audio import SignalDistortionRatio, ScaleInvariantSignalDistortionRatio
 import os
 import torch.nn.functional as f
 from inference import * 
@@ -52,6 +52,7 @@ class Metrics():
     def __init__(self, device: str = "cuda") -> None: 
         self.metrics = dict()
         self.sdr_calc = SignalDistortionRatio().to(device)
+        self.si_sdr_calc = ScaleInvariantSignalDistortionRatio(zero_mean=True).to(device)
 
     def signal_distortion_ratio(
         self, 
@@ -60,13 +61,22 @@ class Metrics():
     ) -> float: 
         cur_sdr = self.sdr_calc(preds, targets).item()
         return cur_sdr
+    def si_signal_distortion_ratio(
+        self, 
+        preds: torch.Tensor, 
+        targets: torch.Tensor
+    ) -> float: 
+        cur_si_sdr = self.si_sdr_calc(preds, targets).item()
+        return cur_si_sdr
 
     def get_metrics(self) -> dict: 
         self.metrics["avg_sdr"]  = self.sdr_calc.compute().item()
+        self.metrics["avg_si_sdr"] = self.si_sdr_calc.compute().item()
         return self.metrics
 
     def reset_metrics(self) -> None: 
         self.sdr_calc.reset()
+        self.si_sdr_calc.reset()
         self.metrics = dict()
 
 """
@@ -103,13 +113,15 @@ load_train_state
     the epoch and the metric dictionary
 """
 def load_train_state(
-    model: nn.Module, 
+    train_model: nn.Module, 
+    ref_model: nn.Module, 
     optimizer: Optimizer, 
     scheduler: LRScheduler, 
     path: str, 
 ) -> tuple: 
     state = torch.load(path)
-    model.load_state_dict(state["model_state_dict"])
+    train_model.load_state_dict(state["model_state_dict"])
+    ref_model.load_state_dict(state["model_state_dict"])
     optimizer.load_state_dict(state["optimizer_state_dict"])
     scheduler.load_state_dict(state["scheduler_state_dict"])
 
@@ -129,6 +141,25 @@ def load_model_state(
     state = torch.load(path)
     model.load_state_dict(state)
 
+
+"""
+turns gradients off in a model
+"""
+def freeze_model(
+    model: nn.Module
+) -> None: 
+    for p in model.parameters(): 
+        p.requires_grad = False
+
+"""
+turns gradients on in a model
+"""
+def unfreeze_model(
+    model: nn.Module
+) -> None: 
+    for p in model.parameters(): 
+        p.requires_grad = True
+
 """
 train_epoch
 
@@ -139,18 +170,21 @@ train_epoch
     (train_avg_loss), and the peak memory usage (train_peak_mem)
 """
 def train_epoch(
-    model: nn.Module, 
+    train_model: nn.Module, 
+    ref_model: nn.Module, 
     dataloader: DataLoader,
     optimizer: Optimizer, 
     scheduler: LRScheduler, 
     criterion: nn.Module, 
+    preference_rank: nn.Module,
     scaler: GradScaler, 
     grad_acum: bool = False, 
     acum_steps: int = 8, 
     device: str = "cuda", 
     batch_scheduler: bool = True
 ) -> dict:
-    model.train()
+    train_model.train()
+    ref_model.eval()
     optimizer.zero_grad()
     loss_meter = AverageMeter()
     batch_loss = 0
@@ -172,8 +206,20 @@ def train_epoch(
 
         #mixed precision calculate loss
         with torch.amp.autocast(device_type=device, dtype=torch.bfloat16):
-            predictions = model(mix)
-            loss = criterion(predictions, targets)
+            theta_outputs = train_model(mix, True)
+            with torch.inference_mode(): 
+                ref_outputs = ref_model(mix, True)
+
+            theta_pref = preference_rank(theta_outputs)
+            ref_pref = preference_rank(ref_outputs)
+
+            loss = criterion(
+                theta_pref['yw_prob'], 
+                ref_pref['yw_prob'], 
+                theta_pref['yl_prob'], 
+                ref_pref['yl_prob']
+            )
+
             if grad_acum: 
                 loss /= acum_steps
 
@@ -235,14 +281,13 @@ validate_epoch
 @breif: 
     Validates one epoch using SDR. 
 @returns 
-    A dictionary containingn the average validation loss (val_avg_loss), 
+    A dictionary containing the average validation loss (val_avg_loss), 
     the average SDR (avg_sdr), and the peak memory usage (val_peak_mem)
 """
 def validate_epoch(
     model: nn.Module, 
     dataloader: DataLoader,
     criterion: nn.Module, 
-    scaler: GradScaler, 
     device: str = "cuda"
 ) -> dict: 
     model.eval()
@@ -276,6 +321,7 @@ def validate_epoch(
                 loss = criterion(prediction, target)
 
         cur_sdr = metrics_meter.signal_distortion_ratio(prediction, target)
+        cur_si_sdr = metrics_meter.si_signal_distortion_ratio(prediction, target)
         #calculate validation loss
         batch_loss = loss.item()
         loss_meter.update(batch_loss)
@@ -289,6 +335,7 @@ def validate_epoch(
             loss=f"{batch_loss:.4f}", 
             avg_loss=f"{loss_meter.avg:.4f}", 
             cur_sdr=f"{cur_sdr:.4f}", 
+            cur_si_sdr=f"{cur_si_sdr}", 
             avg_sdr=f"{metrics_meter.get_metrics()['avg_sdr']:.4f}", 
             cur_mem=f"{current_mem}GB", 
             max_mem=f"{peak_mem}GB"
@@ -297,9 +344,9 @@ def validate_epoch(
 
     metrics = {
         "val_avg_loss": loss_meter.avg, 
-        "avg_sdr": metrics_meter.get_metrics()["avg_sdr"], 
         "val_peak_mem": peak_mem, 
     }
+    metrics.update(metrics_meter.get_metrics())
 
     return metrics
 

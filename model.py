@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as fn
 import torch.distributions as dist
 from torch.utils.checkpoint import checkpoint
+from typing import * 
 
 """
 RotaryEmbedding
@@ -557,6 +558,8 @@ class MaskSampler(nn.Module):
     """
     @param: 
         x : (B, chan, F, L_fft, 2) a real valued tensor of shape 
+        sample : tells the module whether or not to sample
+        a potential mask
     @returns: 
         if training: both the deterministic mask and sampled / exploration 
         mask and their densities. 
@@ -568,7 +571,11 @@ class MaskSampler(nn.Module):
             -> mask[..., 0] is the rIRM
             -> mask[..., 1] is the predicted phase
     """
-    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]: 
+    def forward(
+        self, 
+        x: torch.Tensor, 
+        sample: bool
+    ) -> dict[str, torch.Tensor]: 
         x_sigmoid = torch.sigmoid(x)
         param_mag, param_phase = torch.split(x_sigmoid, 1, dim=-1)
         a_mag, b_mag = self.get_a_b(param_mag)
@@ -576,7 +583,7 @@ class MaskSampler(nn.Module):
         beta_dist_magnitude = dist.beta.Beta(a_mag, b_mag)
         beta_dist_phase = dist.beta.Beta(a_phase, b_phase)
 
-        if self.training: 
+        if sample:  
             #calculate sampled values
             sampled_magnitudes = beta_dist_magnitude.rsample()
             sampled_phases = beta_dist_phase.rsample()
@@ -602,7 +609,7 @@ class MaskSampler(nn.Module):
         param_phase = param_phase * 2 * torch.pi
         deterministic_mask = torch.concat((param_mag, param_phase), dim=-1)
 
-        if self.training: 
+        if sample: 
             return {
                 'd_mask': deterministic_mask, 
                 's_mask': sampled_mask, 
@@ -678,13 +685,19 @@ class StochasticBSRoformer(nn.Module):
         It is all beta distribution reparametrization sampling. 
     @params: 
         x: (B, channels, L)
+        sample : tells the model whether or not to return a 
+        deterministic and sampled mask
     @returns: 
         d_masks: the batch of deterministic audio predictions
         d_densities: the batch of deterministic densities
         if training : s_masks: the batch of sampled masks from mask_sampler
         if training : s_densities: the batch of sampled densities from mask_sampler
     """
-    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]: 
+    def forward(
+        self, 
+        x: torch.Tensor, 
+        sample: bool
+    ) -> dict[str, torch.Tensor]: 
         #(B, channels, F, L_fft, 2)
         spectrograms = self.stft_layer(x)
         #(B, bands, L_fft, hidden_dim)
@@ -725,7 +738,7 @@ class StochasticBSRoformer(nn.Module):
         d_audio = self.istft_layer(d_spectrogram)
 
         #reconstruct sampled audio
-        if self.training: 
+        if sample: 
             s_mask = masks['s_mask']
             s_rIRM, s_phases = s_mask[..., 0], s_mask[..., 1]
             s_magnitudes = input_magnitude * s_rIRM
@@ -733,7 +746,7 @@ class StochasticBSRoformer(nn.Module):
             s_audio = self.istft_layer(s_spectrogram)
         
 
-        if self.training: 
+        if sample: 
             return {
                 'd_audio': d_audio, 
                 's_audio': s_audio, 
@@ -907,3 +920,43 @@ class ContinousDPOLoss(nn.Module):
 
         return batch_loss
 
+"""
+PreferenceRank
+
+@brief: 
+    A class to use a score function to rank pairs of audio
+    for use in DPO loss. The score function can be any function
+    that returns a scaler value. 
+"""
+class PreferenceRank(nn.Module): 
+    def __init__(
+        self, 
+        score_fn: Callable[[torch.Tensor], float]
+    ) -> None: 
+        super().__init__()
+        self.score_fn = score_fn
+
+    """
+    rank_pairs : the dictionary returned from a StochasticBSRoformer
+    with sample set to true. Must contain: 
+        d_audio : (B,L)
+        s_audio : (B,L)
+        d_densities : (B,)
+        s_densities : (B,)
+    """
+    def forward(
+        self, 
+        rank_pairs
+    ) -> dict[str, torch.Tensor]: 
+
+        score_d = self.score_fn(rank_pairs['d_audio'])
+        score_s = self.score_fn(rank_pairs['s_audio'])
+
+        result = dict()
+
+        result['yw'] = rank_pairs['d_audio'] if score_d > score_s else rank_pairs['s_audio']
+        result['yl'] = rank_pairs['s_audio'] if score_d > score_s else rank_pairs['d_audio']
+        result['yw_prob'] = rank_pairs['d_audio'] if score_d > score_s else rank_pairs['s_audio']
+        result['yl_prob'] = rank_pairs['s_audio'] if score_d > score_s else rank_pairs['d_audio']
+
+        return result

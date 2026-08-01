@@ -52,7 +52,8 @@ def run_inference_ola(
     chunk_idx = 0
     for batch in mini_batches: 
         batch = batch.squeeze(1) #squeeze out batch dim = 1
-        processed = model(batch)
+        m_output = model(batch, False)
+        processed = m_output['d_audio']
         windowed = processed * window
 
         for i in range(batch.shape[0]): 
