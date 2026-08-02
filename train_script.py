@@ -46,12 +46,12 @@ config ={
 
     #hyperparams
     'lr': 5e-4, 
-    'batch_size': 32, 
+    'batch_size': 16, 
     'sample_rate': 44100.0,
     'epochs': 300, 
     'warmup_epochs': 10, 
     'grad_acum': True, 
-    'grad_acum_steps': 2, 
+    'grad_acum_steps': 4, 
     'beta': 0.1, 
 
     #dataset_params
@@ -188,12 +188,13 @@ for i in range(epoch, config['epochs']):
     
     train_metrics = train_epoch(
         train_model, ref_model, 
-        train_loader, optimizer, scheduler, criterion, preference_rank, scaler, 
+        train_loader, optimizer, scheduler, criterion, distance_fn, 
+        preference_rank, scaler, 
         grad_acum=config['grad_acum'], acum_steps=config['grad_acum_steps'], 
         device=DEVICE, batch_scheduler=False
     )
     val_metrics = validate_epoch(
-        train_model, val_loader, criterion, device=DEVICE
+        train_model, val_loader, distance_fn, device=DEVICE
     )
 
     metrics_and_data.update(train_metrics)

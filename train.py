@@ -176,6 +176,7 @@ def train_epoch(
     optimizer: Optimizer, 
     scheduler: LRScheduler, 
     criterion: nn.Module, 
+    mae_loss: nn.Module, 
     preference_rank: nn.Module,
     scaler: GradScaler, 
     grad_acum: bool = False, 
@@ -187,6 +188,7 @@ def train_epoch(
     ref_model.eval()
     optimizer.zero_grad()
     loss_meter = AverageMeter()
+    mae_loss_meter = AverageMeter()
     batch_loss = 0
 
     progress = tqdm(
@@ -206,12 +208,12 @@ def train_epoch(
 
         #mixed precision calculate loss
         with torch.amp.autocast(device_type=device, dtype=torch.bfloat16):
-            theta_outputs = train_model(mix, True)
+            theta_outputs = train_model(mix, sample=True)
             with torch.inference_mode(): 
-                ref_outputs = ref_model(mix, True)
+                ref_outputs = ref_model(mix, sample=True)
 
-            theta_pref = preference_rank(theta_outputs)
-            ref_pref = preference_rank(ref_outputs)
+            theta_pref = preference_rank(theta_outputs, targets)
+            ref_pref = preference_rank(ref_outputs, targets)
 
             loss = criterion(
                 theta_pref['yw_prob'], 
@@ -219,6 +221,9 @@ def train_epoch(
                 theta_pref['yl_prob'], 
                 ref_pref['yl_prob']
             )
+            with torch.inference_mode(): 
+                batch_mae_loss = mae_loss(theta_outputs['d_audio'], targets)
+                mae_loss_meter.update(batch_mae_loss.item())
 
             if grad_acum: 
                 loss /= acum_steps
@@ -239,7 +244,7 @@ def train_epoch(
             loss_meter.update(batch_loss)
             #gradient clipping
             scaler.unscale_(optimizer)
-            total_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            total_norm = torch.nn.utils.clip_grad_norm_(train_model.parameters(), 1.0)
 
             #update step
             scaler.step(optimizer)
@@ -257,6 +262,8 @@ def train_epoch(
         progress.set_postfix(
             loss=f"{loss_meter.val:.2f}", 
             avg_loss=f"{loss_meter.avg:.2f}", 
+            mae_loss=f"{mae_loss_meter.val:.2f}", 
+            avg_mae_loss=f"{mae_loss_meter.avg:.2f}", 
             lr=f"{optimizer.param_groups[0]['lr']:.6f}", 
             cur_mem=f"{current_mem:.2f}GB", 
             max_mem=f"{peak_mem:.2f}GB", 
@@ -268,6 +275,7 @@ def train_epoch(
 
     metrics = {
         "train_avg_loss": loss_meter.avg, 
+        "train_avg_mae_los": mae_loss_meter.avg, 
         "train_peak_mem": peak_mem, 
         "lr": optimizer.param_groups[0]['lr'], 
         "total_norm": total_norm

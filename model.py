@@ -576,12 +576,17 @@ class MaskSampler(nn.Module):
         x: torch.Tensor, 
         sample: bool
     ) -> dict[str, torch.Tensor]: 
+        #force between [0,1]
+        input_dtype = x.dtype
+
         x_sigmoid = torch.sigmoid(x)
         param_mag, param_phase = torch.split(x_sigmoid, 1, dim=-1)
         a_mag, b_mag = self.get_a_b(param_mag)
         a_phase, b_phase = self.get_a_b(param_phase)
-        beta_dist_magnitude = dist.beta.Beta(a_mag, b_mag)
-        beta_dist_phase = dist.beta.Beta(a_phase, b_phase)
+
+        #create distributions
+        beta_dist_magnitude = dist.beta.Beta(a_mag.to(torch.float32), b_mag.to(torch.float32))
+        beta_dist_phase = dist.beta.Beta(a_phase.to(torch.float32), b_phase.to(torch.float32))
 
         if sample:  
             #calculate sampled values
@@ -593,21 +598,23 @@ class MaskSampler(nn.Module):
             sampled_densities_phase = beta_dist_phase.log_prob(sampled_phases)
             sampled_densities = torch.concat((sampled_densities_mag, sampled_densities_phase), dim=-1)
             #operate in log space
-            sampled_density = torch.sum(sampled_densities, dim=(1,2,3,4))
+            sampled_density = torch.sum(sampled_densities, dim=(1,2,3,4)).to(input_dtype)
 
             #scale sampled phases
             sampled_phases = sampled_phases * torch.pi * 2
-            sampled_mask = torch.concat((sampled_magnitudes, sampled_phases), dim=-1)
+            sampled_mask = torch.concat((sampled_magnitudes, sampled_phases), dim=-1).to(input_dtype)
 
         #calculate densities for deterministic masks
-        deterministic_densities_mag = beta_dist_magnitude.log_prob(param_mag)
-        deterministic_densities_phase = beta_dist_phase.log_prob(param_phase)
-        deterministic_densities = torch.concat((deterministic_densities_mag, deterministic_densities_phase), dim=-1)
+        deterministic_densities_mag = beta_dist_magnitude.log_prob(param_mag.to(torch.float32))
+        deterministic_densities_phase = beta_dist_phase.log_prob(param_phase.to(torch.float32))
+        deterministic_densities = (
+            torch.concat((deterministic_densities_mag, deterministic_densities_phase), dim=-1)
+        )
         #operate in log space
-        deterministic_density = torch.sum(deterministic_densities, dim=(1,2,3,4))
+        deterministic_density = torch.sum(deterministic_densities, dim=(1,2,3,4)).to(input_dtype)
 
         param_phase = param_phase * 2 * torch.pi
-        deterministic_mask = torch.concat((param_mag, param_phase), dim=-1)
+        deterministic_mask = torch.concat((param_mag, param_phase), dim=-1).to(input_dtype)
 
         if sample: 
             return {
@@ -688,16 +695,17 @@ class StochasticBSRoformer(nn.Module):
         sample : tells the model whether or not to return a 
         deterministic and sampled mask
     @returns: 
-        d_masks: the batch of deterministic audio predictions
-        d_densities: the batch of deterministic densities
-        if training : s_masks: the batch of sampled masks from mask_sampler
-        if training : s_densities: the batch of sampled densities from mask_sampler
+        d_masks : (B, channels, L) : the batch of deterministic audio predictions
+        d_densities : (B,) : the batch of deterministic densities
+        if training : s_masks : (B, channels, L) : the batch of sampled masks from mask_sampler
+        if training : s_densities : (B, channels, L) : the batch of sampled densities from mask_sampler
     """
     def forward(
         self, 
         x: torch.Tensor, 
-        sample: bool
+        sample: bool = True
     ) -> dict[str, torch.Tensor]: 
+        l = x.shape[-1]
         #(B, channels, F, L_fft, 2)
         spectrograms = self.stft_layer(x)
         #(B, bands, L_fft, hidden_dim)
@@ -727,23 +735,23 @@ class StochasticBSRoformer(nn.Module):
 
         #(B, channels, F, L_fft, 2)
         mask_logits = self.mask_estimator(latents)
-        masks = self.mask_sampler(mask_logits)
+        masks = self.mask_sampler(mask_logits, sample)
         input_magnitude = torch.abs(torch.view_as_complex(spectrograms))
 
         #reconstruct deterministic audio
         d_mask = masks['d_mask']
         d_rIRM, d_phases = d_mask[..., 0], d_mask[..., 1]
         d_magnitudes = input_magnitude * d_rIRM
-        d_spectrogram = torch.polar(d_magnitudes, d_phases)
-        d_audio = self.istft_layer(d_spectrogram)
+        d_spectrogram = torch.polar(d_magnitudes.to(torch.float32), d_phases.to(torch.float32))
+        d_audio = self.istft_layer(d_spectrogram, l)
 
         #reconstruct sampled audio
         if sample: 
             s_mask = masks['s_mask']
             s_rIRM, s_phases = s_mask[..., 0], s_mask[..., 1]
             s_magnitudes = input_magnitude * s_rIRM
-            s_spectrogram = torch.polar(s_magnitudes, s_phases)
-            s_audio = self.istft_layer(s_spectrogram)
+            s_spectrogram = torch.polar(s_magnitudes.to(torch.float32), s_phases.to(torch.float32))
+            s_audio = self.istft_layer(s_spectrogram, l)
         
 
         if sample: 
@@ -939,24 +947,25 @@ class PreferenceRank(nn.Module):
     """
     rank_pairs : the dictionary returned from a StochasticBSRoformer
     with sample set to true. Must contain: 
-        d_audio : (B,L)
-        s_audio : (B,L)
+        d_audio : (B, channels, L)
+        s_audio : (B, channels, L)
         d_densities : (B,)
         s_densities : (B,)
     """
     def forward(
         self, 
-        rank_pairs
+        rank_pairs: dict[str, torch.Tensor], 
+        target_audio: torch.Tensor
     ) -> dict[str, torch.Tensor]: 
 
-        score_d = self.score_fn(rank_pairs['d_audio'])
-        score_s = self.score_fn(rank_pairs['s_audio'])
+        score_d = self.score_fn(rank_pairs['d_audio'], target_audio)
+        score_s = self.score_fn(rank_pairs['s_audio'], target_audio)
 
         result = dict()
 
         result['yw'] = rank_pairs['d_audio'] if score_d > score_s else rank_pairs['s_audio']
         result['yl'] = rank_pairs['s_audio'] if score_d > score_s else rank_pairs['d_audio']
-        result['yw_prob'] = rank_pairs['d_audio'] if score_d > score_s else rank_pairs['s_audio']
-        result['yl_prob'] = rank_pairs['s_audio'] if score_d > score_s else rank_pairs['d_audio']
+        result['yw_prob'] = rank_pairs['d_density'] if score_d > score_s else rank_pairs['s_density']
+        result['yl_prob'] = rank_pairs['s_density'] if score_d > score_s else rank_pairs['d_density']
 
         return result
